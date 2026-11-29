@@ -2,7 +2,8 @@ const express = require('express');
 const { getDb, createShowtime } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 // GET /api/showtimes/:id/seats  -> full seat map for a showtime
 router.get('/:id/seats', async (req, res) => {

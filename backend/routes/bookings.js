@@ -3,7 +3,8 @@ const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const { buildKHQR } = require('../khqr');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 const rand = (p) => p + Math.random().toString(36).slice(2, 10).toUpperCase();
 

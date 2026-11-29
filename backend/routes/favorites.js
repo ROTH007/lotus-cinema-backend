@@ -2,7 +2,8 @@ const express = require('express');
 const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 // GET /api/favorites  -> the customer's favorite movies (full movie cards)
 router.get('/', auth, async (req, res) => {

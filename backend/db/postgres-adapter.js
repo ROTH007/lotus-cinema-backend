@@ -62,8 +62,15 @@ function executor() {
  * Returns { sql, values(...) } where values(...) turns whatever the
  * route passed to .run()/.get()/.all() into the positional array pg
  * expects.
+ *
+ * Also translates SQLite's datetime('now') into the same UTC
+ * 'YYYY-MM-DD HH24:MI:SS' text the Postgres schema's column defaults
+ * write (the Oracle adapter does the equivalent with SYSTIMESTAMP).
  */
-function compile(sql) {
+const PG_NOW = `to_char(now() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS')`;
+
+function compile(rawSql) {
+  const sql = rawSql.replace(/datetime\(\s*\\?'now\\?'\s*\)/gi, PG_NOW);
   const namedFields = [...sql.matchAll(/@(\w+)/g)].map((m) => m[1]);
 
   if (namedFields.length) {

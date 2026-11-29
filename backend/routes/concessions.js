@@ -2,7 +2,8 @@ const express = require('express');
 const { getDb } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 // NOTE: the column is item_size — `size` is a reserved word in Oracle.
 // The API still exposes it as `size` so the React side is unchanged.

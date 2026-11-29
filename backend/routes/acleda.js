@@ -3,7 +3,8 @@ const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const acleda = require('../acleda');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 // GET /api/acleda/status  -> is live mode configured?
 router.get('/status', (req, res) => {

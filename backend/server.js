@@ -36,6 +36,24 @@ app.get('*', (req, res, next) => {
   });
 });
 
+// Global error handler — must stay AFTER every route.
+// Async route errors reach here via utils/asyncHandler.js. The full
+// error is logged server-side only; the client gets a generic message,
+// never the raw database error. (Express recognises an error handler
+// by its 4 parameters, so `next` must stay even where unused.)
+app.use((err, req, res, next) => {
+  const status = err.status || err.statusCode;
+  // Client errors raised by express.json() (malformed JSON = 400,
+  // body too large = 413) keep their status.
+  if (status >= 400 && status < 500) {
+    if (res.headersSent) return next(err);
+    return res.status(status).json({ error: 'Bad request' });
+  }
+  console.error(`[${req.method} ${req.originalUrl}]`, err);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: 'Internal server error' });
+});
+
 const PORT = process.env.PORT || 4000;
 
 // Connect (and seed, in demo/Postgres-first-boot mode) BEFORE accepting requests.

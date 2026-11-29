@@ -3,7 +3,8 @@ const bcrypt = require('bcryptjs');
 const { getDb } = require('../db');
 const { sign, auth } = require('../config/auth');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 // POST /api/auth/register  (always creates a CUSTOMER)
 router.post('/register', async (req, res) => {

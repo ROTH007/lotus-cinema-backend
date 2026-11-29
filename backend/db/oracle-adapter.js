@@ -73,6 +73,10 @@ async function initPool() {
 
 // The routes are written in SQLite dialect. Translate the handful of
 // constructs Oracle spells differently.
+const ON_CONFLICT_NOTHING = /\s*ON\s+CONFLICT\s*(?:\([^)]*\))?\s*DO\s+NOTHING/gi;
+// Statements whose duplicate-key error (ORA-00001) means "already there, fine".
+const IGNORE_DUPES = /INSERT\s+OR\s+IGNORE|ON\s+CONFLICT\s*(?:\([^)]*\))?\s*DO\s+NOTHING/i;
+
 function translate(sql) {
   let s = sql;
 
@@ -85,6 +89,11 @@ function translate(sql) {
 
   // INSERT OR IGNORE  ->  MERGE-less trick: handled by caller catching DUP_VAL
   s = s.replace(/INSERT\s+OR\s+IGNORE\s+INTO/gi, 'INSERT INTO');
+
+  // ON CONFLICT [(cols)] DO NOTHING (Postgres/SQLite) is not Oracle
+  // syntax (ORA-00933). Strip it; the caller then swallows ORA-00001
+  // exactly like INSERT OR IGNORE (see IGNORE_DUPES below).
+  s = s.replace(ON_CONFLICT_NOTHING, '');
 
   // LIMIT n  ->  FETCH FIRST n ROWS ONLY
   s = s.replace(/\bLIMIT\s+(\d+)\b/gi, 'FETCH FIRST $1 ROWS ONLY');
@@ -193,7 +202,7 @@ function lower(row) {
 
 /* ---------- statement ---------- */
 function makeStatement(rawSql, getConn) {
-  const ignoreDupes = /INSERT\s+OR\s+IGNORE/i.test(rawSql);
+  const ignoreDupes = IGNORE_DUPES.test(rawSql);
   const sql = translate(rawSql);
 
   async function exec(params, opts = {}) {

@@ -2,7 +2,8 @@ const express = require('express');
 const { getDb } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 
-const router = express.Router();
+const { asyncRouter } = require('../utils/asyncHandler');
+const router = asyncRouter(express.Router());
 
 // attach genres array to a movie row
 async function withGenres(db, movie) {
