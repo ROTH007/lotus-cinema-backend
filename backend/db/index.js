@@ -72,6 +72,12 @@ function asyncWrap(raw) {
 
 async function initDb() {
   if (handle) return handle;
+  const h = await connectDb();
+  await ensureFeaturedBanners(h);
+  return h;
+}
+
+async function connectDb() {
 
   if (USE_ORACLE) {
     const { initPool, makeDb } = require('./oracle-adapter');
@@ -118,6 +124,32 @@ async function initDb() {
   if (firstRun) await seed();
   handle = asyncWrap(db);
   return handle;
+}
+
+/*
+ * featured_banners — which movies the homepage banner shows, in order.
+ * Added after the original schema, so it is created on every boot if it
+ * is missing (existing databases get it without a re-seed). Empty table
+ * = homepage falls back to the first Now Showing movies.
+ */
+async function ensureFeaturedBanners(h) {
+  if (USE_ORACLE) {
+    try {
+      await h.exec(
+        'CREATE TABLE featured_banners (' +
+          'movie_id NUMBER(10) PRIMARY KEY REFERENCES movies(movie_id) ON DELETE CASCADE, ' +
+          'sort_order NUMBER(10) NOT NULL)'
+      );
+    } catch (e) {
+      if (!/ORA-00955/.test(e.message)) throw e; // 00955 = table already exists
+    }
+    return;
+  }
+  await h.exec(
+    'CREATE TABLE IF NOT EXISTS featured_banners (' +
+      'movie_id INTEGER PRIMARY KEY REFERENCES movies(movie_id) ON DELETE CASCADE, ' +
+      'sort_order INTEGER NOT NULL)'
+  );
 }
 
 // Routes call this synchronously; initDb() has already run at boot.

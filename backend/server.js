@@ -18,6 +18,7 @@ app.use('/api/favorites', require('./routes/favorites'));
 app.use('/api/concessions', require('./routes/concessions'));
 app.use('/api/acleda', require('./routes/acleda'));
 app.use('/api/manager', require('./routes/manager'));
+app.use('/api/banners', require('./routes/banners'));
 
 // One label used everywhere — health check, startup banner, error hints —
 // so all three always agree instead of drifting out of sync.
