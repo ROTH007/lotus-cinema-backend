@@ -22,9 +22,12 @@ const express = require('express');
 const { getDb } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 const { asyncRouter } = require('../utils/asyncHandler');
+const {
+  readImageBody, checkImage, saveImage, readImage, deleteImage, sendImage, imageTooLarge, isMissingTable,
+} = require('../utils/imageUpload');
 
 const router = asyncRouter(express.Router());
-const MAX_IMAGE_BYTES = 1024 * 1024; // 1 MB
+const IMAGES = 'promo_popup_images';
 const OWN_IMAGE = /^\/api\/popups\/image\/(\d+)$/;
 const COLUMNS = 'popup_id, title, image_url, link_url, is_active, start_at, end_at, sort_order, created_at';
 
@@ -46,10 +49,6 @@ const toPopup = (r) => ({
   sortOrder: Number(r.sort_order) || 0,
   createdAt: r.created_at,
 });
-
-// The table doesn't exist yet (Neon/Oracle before the SQL file is run).
-const isMissingTable = (e) =>
-  /no such table|does not exist|ORA-00942/i.test(String(e && e.message));
 
 const NOT_SET_UP = {
   error: 'Popup tables are not set up on this database yet. Run sql/promo_popups.postgres.sql or sql/promo_popups.oracle.sql first.',
@@ -100,22 +99,12 @@ function validate(body) {
   return { value: { title, imageUrl, linkUrl, isActive, startAt, endAt, sortOrder } };
 }
 
-// Image type from the file's first bytes, never from its name or the
-// Content-Type the browser sent.
-function sniffImage(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
-  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
-  if (buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
-  if (buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
-  return null;
-}
-
 // Remove an uploaded image once no popup uses it.
 async function dropImageIfUnused(db, url) {
   const m = OWN_IMAGE.exec(url || '');
   if (!m) return;
   const used = await db.prepare('SELECT popup_id FROM promo_popups WHERE image_url = ?').get(url);
-  if (!used) await db.prepare('DELETE FROM promo_popup_images WHERE image_id = ?').run(Number(m[1]));
+  if (!used) await deleteImage(db, IMAGES, Number(m[1]));
 }
 
 /* ---------------- public ---------------- */
@@ -145,15 +134,13 @@ router.get('/image/:id', async (req, res) => {
   if (!Number.isInteger(id) || id <= 0) return res.status(404).end();
   let row;
   try {
-    row = await getDb().prepare('SELECT mime, data FROM promo_popup_images WHERE image_id = ?').get(id);
+    row = await readImage(getDb(), IMAGES, id);
   } catch (e) {
     if (isMissingTable(e)) return res.status(404).end();
     throw e;
   }
   if (!row) return res.status(404).end();
-  res.set('Cache-Control', 'public, max-age=86400');
-  res.set('X-Content-Type-Options', 'nosniff');
-  res.type(row.mime).send(Buffer.from(row.data, 'base64'));
+  sendImage(res, row);
 });
 
 /* ---------------- manager only ---------------- */
@@ -172,27 +159,18 @@ router.get('/', auth, managerOnly, async (req, res) => {
 
 // auth + managerOnly run BEFORE the body is read, so a non-manager's
 // upload is refused without being parsed.
-router.post(
-  '/image',
-  auth,
-  managerOnly,
-  express.raw({ type: () => true, limit: MAX_IMAGE_BYTES }),
-  async (req, res) => {
+router.post('/image', auth, managerOnly, readImageBody, async (req, res) => {
     const buf = req.body;
-    if (!Buffer.isBuffer(buf) || !buf.length) return res.status(400).json({ error: 'No image received' });
-    const mime = sniffImage(buf);
-    if (!mime) return res.status(415).json({ error: 'Only JPG, PNG or WebP images are allowed' });
+    const chk = checkImage(buf);
+    if (chk.error) return res.status(chk.status).json({ error: chk.error });
     try {
-      const r = await getDb()
-        .prepare('INSERT INTO promo_popup_images (mime, data) VALUES (?, ?)')
-        .run(mime, buf.toString('base64'));
-      res.status(201).json({ imageUrl: `/api/popups/image/${r.lastInsertRowid}`, mime, bytes: buf.length });
+      const id = await saveImage(getDb(), IMAGES, buf, chk.mime);
+      res.status(201).json({ imageUrl: `/api/popups/image/${id}`, mime: chk.mime, bytes: buf.length });
     } catch (e) {
       if (isMissingTable(e)) return res.status(503).json(NOT_SET_UP);
       throw e;
     }
-  }
-);
+});
 
 router.post('/', auth, managerOnly, async (req, res) => {
   const { error, value: v } = validate(req.body);
@@ -254,11 +232,6 @@ router.delete('/:id', auth, managerOnly, async (req, res) => {
 });
 
 // Upload larger than 1 MB: a clear message instead of the generic 413.
-// eslint-disable-next-line no-unused-vars
-router.use((err, req, res, next) => {
-  if (err && err.type === 'entity.too.large')
-    return res.status(413).json({ error: 'Image must be 1 MB or smaller' });
-  next(err);
-});
+router.use(imageTooLarge);
 
 module.exports = router;

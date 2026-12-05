@@ -77,6 +77,9 @@ async function initDb() {
   // Popup tables: created automatically on the SQLite demo only.
   // Postgres (Neon) and Oracle use sql/promo_popups.*.sql, run by hand.
   if (!USE_ORACLE && !USE_POSTGRES) await ensurePromoPopupsSqlite(h);
+  // Phase 1 (images + coupon dates): SQLite demo only. Neon/Oracle use
+  // sql/site_images.*.sql and sql/coupons_dates.*.sql, run by hand.
+  if (!USE_ORACLE && !USE_POSTGRES) await ensurePhase1Sqlite(h);
   return h;
 }
 
@@ -181,6 +184,26 @@ async function ensurePromoPopupsSqlite(h) {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+}
+
+/*
+ * Phase 1 — SQLite demo only:
+ *   site_images: shared uploaded images (POST /api/images)
+ *   coupons.start_at / end_at: optional 'YYYY-MM-DD' validity dates
+ * SQLite has no ADD COLUMN IF NOT EXISTS, so the columns are checked first.
+ */
+async function ensurePhase1Sqlite(h) {
+  await h.exec(`
+    CREATE TABLE IF NOT EXISTS site_images (
+      image_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+      mime       TEXT NOT NULL CHECK (mime IN ('image/jpeg', 'image/png', 'image/webp')),
+      data       TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+  const cols = (await h.prepare('PRAGMA table_info(coupons)').all()).map((c) => c.name);
+  if (!cols.includes('start_at')) await h.exec('ALTER TABLE coupons ADD COLUMN start_at TEXT');
+  if (!cols.includes('end_at')) await h.exec('ALTER TABLE coupons ADD COLUMN end_at TEXT');
 }
 
 // Routes call this synchronously; initDb() has already run at boot.

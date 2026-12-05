@@ -7,6 +7,8 @@ const { initDb, getDb, USE_ORACLE, USE_POSTGRES } = require('./db');
 const { releaseExpiredHolds } = require('./utils/bookingHolds');
 
 const app = express();
+// Render (and most hosts) put one proxy in front: trust it so req.ip is the real client IP
+app.set('trust proxy', 1);
 app.use(cors());
 app.use(express.json());
 
@@ -22,6 +24,8 @@ app.use('/api/manager', require('./routes/manager'));
 app.use('/api/banners', require('./routes/banners'));
 app.use('/api/popups', require('./routes/popups'));
 app.use('/api/bakong', require('./routes/bakong-route'));
+app.use('/api/images', require('./routes/images'));
+app.use('/api/coupons', require('./routes/coupons'));
 
 // One label used everywhere — health check, startup banner, error hints —
 // so all three always agree instead of drifting out of sync.

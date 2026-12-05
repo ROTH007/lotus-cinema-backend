@@ -3,75 +3,54 @@ const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const { buildKHQR, DEFAULT_TTL_MS } = require('../khqr');
 const bakong = require('../bakong');
+const { priceBooking } = require('../utils/pricing');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
 
 const rand = (p) => p + Math.random().toString(36).slice(2, 10).toUpperCase();
 
-// POST /api/bookings  { showtimeId, showSeatIds[], couponCode?, paymentMethod }
+// POST /api/bookings/quote  (public)
+//   { showtimeId, showSeatIds[], food?[{itemId, quantity}], couponCode? }
+//   -> { seatTotal, foodTotal, subtotal, discountPct, discount, total,
+//        coupon: { code, valid, reason? } | null }
+// Same calculation as POST /api/bookings (utils/pricing.js). A bad coupon
+// is reported here (no discount + reason) instead of rejected.
+router.post('/quote', async (req, res) => {
+  try {
+    const p = await priceBooking(getDb(), req.body || {}, { onBadCoupon: 'report' });
+    res.json({
+      seatTotal: p.seatTotal,
+      foodTotal: p.foodTotal,
+      subtotal: p.subtotal,
+      discountPct: p.discountPct,
+      discount: p.discount,
+      total: p.total,
+      coupon: p.coupon
+        ? { code: p.coupon.code, valid: p.coupon.valid, ...(p.coupon.valid ? {} : { reason: p.coupon.reason }) }
+        : null,
+    });
+  } catch (e) {
+    if (e && Number.isInteger(e.code) && e.code >= 400 && e.code < 500)
+      return res.status(e.code).json({ error: e.msg });
+    throw e;
+  }
+});
+
+// POST /api/bookings  { showtimeId, showSeatIds[], couponCode?, paymentMethod, food? }
+// An invalid, inactive or expired coupon is rejected (400), not ignored.
 router.post('/', auth, async (req, res) => {
   const { showtimeId, showSeatIds, couponCode, paymentMethod, food } = req.body || {};
-  if (!showtimeId || !Array.isArray(showSeatIds) || !showSeatIds.length)
-    return res.status(400).json({ error: 'Pick at least one seat' });
-  if (showSeatIds.length > 10)
-    return res.status(400).json({ error: 'Max 10 seats per booking' });
-
   const db = getDb();
 
   try {
     const result = await db.transaction(async () => {
-      // lock check: all seats must still be AVAILABLE for this showtime
-      const placeholders = showSeatIds.map(() => '?').join(',');
-      const seats = await db
-    .prepare(
-          `SELECT ss.show_seat_id, ss.status, ss.price
-           FROM show_seats ss
-           WHERE ss.showtime_id = ? AND ss.show_seat_id IN (${placeholders})`
-        )
-        .all(showtimeId, ...showSeatIds);
-
-      if (seats.length !== showSeatIds.length)
-        throw { code: 400, msg: 'Some seats are invalid for this showtime' };
-      const taken = seats.find((s) => s.status !== 'AVAILABLE');
-      if (taken) throw { code: 409, msg: 'Sorry, a seat was just taken. Please pick again.' };
-
-      const seatTotal = seats.reduce((a, s) => a + s.price, 0);
-
-      // Food: always price from the DB. Never trust a price sent by the client.
-      let foodTotal = 0;
-      let foodLines = [];
-      if (Array.isArray(food) && food.length) {
-        if (food.length > 20) throw { code: 400, msg: 'Too many items' };
-        for (const line of food) {
-          const qty = parseInt(line.quantity, 10);
-          if (!qty || qty < 1 || qty > 20)
-            throw { code: 400, msg: 'Invalid quantity for a menu item' };
-          const item = await db
-            .prepare('SELECT item_id, price, available FROM concessions WHERE item_id = ?')
-            .get(line.itemId);
-          if (!item) throw { code: 400, msg: 'Menu item not found' };
-          if (!item.available) throw { code: 400, msg: 'A menu item is no longer available' };
-          foodTotal += item.price * qty;
-          foodLines.push({ itemId: item.item_id, qty, unitPrice: item.price });
-        }
-      }
-
-      const subtotal = Math.round((seatTotal + foodTotal) * 100) / 100;
-
-      // coupon
-      let discount = 0;
-      let couponId = null;
-      if (couponCode) {
-        const c = await db
-    .prepare('SELECT * FROM coupons WHERE code = ? AND active = 1')
-          .get(couponCode.toUpperCase());
-        if (c) {
-          couponId = c.coupon_id;
-          discount = Math.round(subtotal * (c.discount_pct / 100) * 100) / 100;
-        }
-      }
-      const total = Math.round((subtotal - discount) * 100) / 100;
+      // seats, snacks and coupon: the shared calculation (utils/pricing.js)
+      const { seatTotal, foodLines, foodTotal, subtotal, couponId, discount, total } = await priceBooking(
+        db,
+        { showtimeId, showSeatIds, food, couponCode },
+        { onBadCoupon: 'reject' }
+      );
 
       // Bakong live mode: a KHQR booking waits for a real payment.
       // It starts PENDING and holds its seats for 10 minutes; only a

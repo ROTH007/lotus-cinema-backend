@@ -174,6 +174,7 @@ function pkFor(sql) {
     coupons: 'coupon_id',
     promo_popups: 'popup_id',
     promo_popup_images: 'image_id',
+    site_images: 'image_id',
   };
   return map[table] || null;
 }
