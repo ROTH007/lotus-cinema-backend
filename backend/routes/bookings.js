@@ -1,7 +1,8 @@
 const express = require('express');
 const { getDb } = require('../db');
 const { auth } = require('../config/auth');
-const { buildKHQR } = require('../khqr');
+const { buildKHQR, DEFAULT_TTL_MS } = require('../khqr');
+const bakong = require('../bakong');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -72,14 +73,25 @@ router.post('/', auth, async (req, res) => {
       }
       const total = Math.round((subtotal - discount) * 100) / 100;
 
+      // Bakong live mode: a KHQR booking waits for a real payment.
+      // It starts PENDING and holds its seats for 10 minutes; only a
+      // matching Bakong payment confirms it (utils/bookingHolds.js).
+      // Other methods, demo mode and $0 bookings keep the old behaviour.
+      const method = (paymentMethod || 'KHQR').toUpperCase();
+      const awaitPayment = bakong.enabled() && (method === 'KHQR' || method === 'ABA') && total > 0;
+      const expiresAtMs = Date.now() + DEFAULT_TTL_MS;
+      const bookingStatus = awaitPayment ? 'PENDING' : 'CONFIRMED';
+      const paymentStatus = awaitPayment ? 'PENDING' : 'PAID';
+      const expiresAt = awaitPayment ? new Date(expiresAtMs).toISOString() : null;
+
       // booking
       const ref = rand('LC');
       const bInfo = await db
     .prepare(
           `INSERT INTO bookings (booking_ref,user_id,showtime_id,coupon_id,subtotal,discount,total_price,status)
-           VALUES (?,?,?,?,?,?,?,'CONFIRMED')`
+           VALUES (?,?,?,?,?,?,?,?)`
         )
-        .run(ref, req.user.id, showtimeId, couponId, subtotal, discount, total);
+        .run(ref, req.user.id, showtimeId, couponId, subtotal, discount, total, bookingStatus);
       const bookingId = bInfo.lastInsertRowid;
 
       // seats -> BOOKED, booking_seats, tickets
@@ -116,28 +128,41 @@ router.post('/', auth, async (req, res) => {
         merchant: 'LOTUS CINEMA',
         city: 'PHNOM PENH',
         billNumber: ref,
+        expiresAt: expiresAtMs,
       });
 
       // payment
       await db
         .prepare(
-          'INSERT INTO payments (booking_id, method, txn_ref, amount, khqr_string, payment_status) VALUES (?,?,?,?,?,?)'
+          'INSERT INTO payments (booking_id, method, txn_ref, amount, khqr_string, payment_status, expires_at) VALUES (?,?,?,?,?,?,?)'
         )
         .run(
           bookingId,
-          (paymentMethod || 'KHQR').toUpperCase(),
+          method,
           rand('TXN'),
           total,
           khqrString,
-          'PAID'
+          paymentStatus,
+          expiresAt
         );
 
-      return { bookingId, bookingRef: ref, seatTotal, foodTotal, subtotal, discount, total, khqrString };
+      return {
+        bookingId, bookingRef: ref, seatTotal, foodTotal, subtotal, discount, total, khqrString,
+        status: bookingStatus, paymentStatus, expiresAt,
+      };
     })();
 
     res.json(result);
   } catch (e) {
-    if (e && e.code) return res.status(e.code).json({ error: e.msg });
+    // Our own checks throw { code: <HTTP status>, msg }. Database errors
+    // carry string codes (e.g. SQLITE_CONSTRAINT_UNIQUE) and must never be
+    // used as an HTTP status.
+    if (e && Number.isInteger(e.code) && e.code >= 400 && e.code < 500)
+      return res.status(e.code).json({ error: e.msg });
+    // a seat taken by someone else at the same moment (unique constraint)
+    const code = e && String(e.code || '');
+    if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === '23505' || /ORA-00001/.test(String(e && e.message)))
+      return res.status(409).json({ error: 'Sorry, a seat was just taken. Please pick again.' });
     console.error(e);
     res.status(500).json({ error: 'Booking failed, please try again' });
   }
@@ -228,6 +253,10 @@ router.post('/:id/cancel', auth, async (req, res) => {
          WHERE show_seat_id IN (SELECT show_seat_id FROM booking_seats WHERE booking_id=?)`
       )
       .run(b.booking_id);
+    // booking_seats has UNIQUE(show_seat_id): remove this booking's rows
+    // (tickets first) so the freed seats can be booked again.
+    await db.prepare('DELETE FROM tickets WHERE booking_id=?').run(b.booking_id);
+    await db.prepare('DELETE FROM booking_seats WHERE booking_id=?').run(b.booking_id);
   })();
   res.json({ ok: true });
 });

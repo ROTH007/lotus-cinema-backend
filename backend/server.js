@@ -3,7 +3,8 @@ require('dotenv').config({ quiet: true });   // loads backend/.env if present
 const express = require('express');
 const cors = require('cors');
 const path = require('path');
-const { initDb, USE_ORACLE, USE_POSTGRES } = require('./db');
+const { initDb, getDb, USE_ORACLE, USE_POSTGRES } = require('./db');
+const { releaseExpiredHolds } = require('./utils/bookingHolds');
 
 const app = express();
 app.use(cors());
@@ -20,6 +21,7 @@ app.use('/api/acleda', require('./routes/acleda'));
 app.use('/api/manager', require('./routes/manager'));
 app.use('/api/banners', require('./routes/banners'));
 app.use('/api/popups', require('./routes/popups'));
+app.use('/api/bakong', require('./routes/bakong-route'));
 
 // One label used everywhere — health check, startup banner, error hints —
 // so all three always agree instead of drifting out of sync.
@@ -61,6 +63,13 @@ const PORT = process.env.PORT || 4000;
 // Connect (and seed, in demo/Postgres-first-boot mode) BEFORE accepting requests.
 initDb()
   .then(() => {
+    // KHQR holds: settle pending bookings whose 10-minute hold has ended
+    // (a last Bakong check, then expire and free the seats). No-op when
+    // Bakong is not configured.
+    setInterval(() => {
+      releaseExpiredHolds(getDb()).catch((e) => console.error('Hold sweep failed:', e.message));
+    }, 60 * 1000).unref();
+
     app.listen(PORT, () => {
       console.log(`\n🪷  Lotus Cinema API  →  http://localhost:${PORT}   [${modeLabel}]`);
       console.log(`\n   Manager login:   manager@lotus.com  /  manager123`);
