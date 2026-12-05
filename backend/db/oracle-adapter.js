@@ -172,6 +172,8 @@ function pkFor(sql) {
     tickets: 'ticket_id',
     reviews: 'review_id',
     coupons: 'coupon_id',
+    promo_popups: 'popup_id',
+    promo_popup_images: 'image_id',
   };
   return map[table] || null;
 }

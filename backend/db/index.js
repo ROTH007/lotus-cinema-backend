@@ -74,6 +74,9 @@ async function initDb() {
   if (handle) return handle;
   const h = await connectDb();
   await ensureFeaturedBanners(h);
+  // Popup tables: created automatically on the SQLite demo only.
+  // Postgres (Neon) and Oracle use sql/promo_popups.*.sql, run by hand.
+  if (!USE_ORACLE && !USE_POSTGRES) await ensurePromoPopupsSqlite(h);
   return h;
 }
 
@@ -150,6 +153,34 @@ async function ensureFeaturedBanners(h) {
       'movie_id INTEGER PRIMARY KEY REFERENCES movies(movie_id) ON DELETE CASCADE, ' +
       'sort_order INTEGER NOT NULL)'
   );
+}
+
+/*
+ * promo_popups + promo_popup_images — the homepage popup (Manager → Popup).
+ * SQLite demo only; see sql/promo_popups.postgres.sql / .oracle.sql.
+ * Dates are 'YYYY-MM-DD' text (whole days, Cambodia time), like show_date.
+ * Uploaded images are base64 text, at most 1 MB before encoding.
+ */
+async function ensurePromoPopupsSqlite(h) {
+  await h.exec(`
+    CREATE TABLE IF NOT EXISTS promo_popups (
+      popup_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+      title      TEXT NOT NULL,
+      image_url  TEXT NOT NULL,
+      link_url   TEXT,
+      is_active  INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)),
+      start_at   TEXT,
+      end_at     TEXT,
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS promo_popup_images (
+      image_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+      mime       TEXT NOT NULL,
+      data       TEXT NOT NULL,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
 }
 
 // Routes call this synchronously; initDb() has already run at boot.
