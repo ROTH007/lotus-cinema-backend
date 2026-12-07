@@ -80,6 +80,9 @@ async function initDb() {
   // Phase 1 (images + coupon dates): SQLite demo only. Neon/Oracle use
   // sql/site_images.*.sql and sql/coupons_dates.*.sql, run by hand.
   if (!USE_ORACLE && !USE_POSTGRES) await ensurePhase1Sqlite(h);
+  // Phase 3 (offers + branches): SQLite demo only. Neon/Oracle use
+  // sql/offers_locations.*.sql, run by hand.
+  if (!USE_ORACLE && !USE_POSTGRES) await ensurePhase3Sqlite(h);
   return h;
 }
 
@@ -204,6 +207,94 @@ async function ensurePhase1Sqlite(h) {
   const cols = (await h.prepare('PRAGMA table_info(coupons)').all()).map((c) => c.name);
   if (!cols.includes('start_at')) await h.exec('ALTER TABLE coupons ADD COLUMN start_at TEXT');
   if (!cols.includes('end_at')) await h.exec('ALTER TABLE coupons ADD COLUMN end_at TEXT');
+}
+
+/*
+ * Phase 3 — SQLite demo only (Manager → Offers and Locations):
+ *   offers:   promotions shown on the Offers page, optionally tied to a coupon
+ *   branches: cinema locations shown on the Locations page and the homepage
+ * A table that is created here for the first time is filled with demo rows
+ * (the three coupon offers; one branch per row of `cinemas`). Existing tables
+ * are never touched, so the manager's own data is safe across restarts.
+ * Neon/Oracle start empty and use sql/offers_locations.*.sql.
+ */
+async function ensurePhase3Sqlite(h) {
+  const exists = async (name) =>
+    !!(await h.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+  const hadOffers = await exists('offers');
+  const hadBranches = await exists('branches');
+  await h.exec(`
+    CREATE TABLE IF NOT EXISTS offers (
+      offer_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+      title          TEXT NOT NULL,
+      title_km       TEXT,
+      description    TEXT,
+      description_km TEXT,
+      terms          TEXT,
+      terms_km       TEXT,
+      category       TEXT NOT NULL DEFAULT 'tickets' CHECK (category IN ('tickets', 'snacks', 'combos')),
+      discount_label TEXT,
+      is_featured    INTEGER NOT NULL DEFAULT 0 CHECK (is_featured IN (0, 1)),
+      image_url      TEXT,
+      coupon_id      INTEGER REFERENCES coupons(coupon_id),
+      start_at       TEXT,
+      end_at         TEXT,
+      is_active      INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)),
+      sort_order     INTEGER NOT NULL DEFAULT 0,
+      created_at     TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS branches (
+      branch_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+      name       TEXT NOT NULL,
+      name_km    TEXT,
+      address    TEXT NOT NULL,
+      address_km TEXT,
+      phone      TEXT,
+      hours      TEXT,
+      hours_km   TEXT,
+      image_url  TEXT,
+      map_url    TEXT,
+      cinema_id  INTEGER REFERENCES cinemas(cinema_id),
+      is_active  INTEGER NOT NULL DEFAULT 0 CHECK (is_active IN (0, 1)),
+      sort_order INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+  `);
+
+  if (!hadOffers) {
+    const terms = 'Enter the code on the Payment step. One code per booking. The discount applies to seats and snacks in that booking.';
+    const termsKm = 'បញ្ចូលកូដនៅជំហានទូទាត់។ កូដមួយសម្រាប់ការកក់មួយ។ ការបញ្ចុះតម្លៃអនុវត្តលើកៅអី និងអាហារសម្រន់ក្នុងការកក់នោះ។';
+    const demo = [
+      ['WELCOME10', 1, 'Welcome to Lotus Cinema', 'សូមស្វាគមន៍មកកាន់ Lotus Cinema',
+        'Take 10% off your seats and snacks in one booking.', 'បញ្ចុះតម្លៃ ១០% លើកៅអី និងអាហារសម្រន់ ក្នុងការកក់មួយ។'],
+      ['STUDENT20', 0, 'Student Discount', 'ការបញ្ចុះតម្លៃសម្រាប់សិស្សនិស្សិត',
+        'Students save 20% on seats and snacks in one booking.', 'សិស្សនិស្សិតសន្សំ ២០% លើកៅអី និងអាហារសម្រន់ ក្នុងការកក់មួយ។'],
+      ['LOTUS15', 0, 'Lotus 15', 'Lotus 15',
+        '15% off your seats and snacks in one booking.', 'បញ្ចុះតម្លៃ ១៥% លើកៅអី និងអាហារសម្រន់ ក្នុងការកក់មួយ។'],
+    ];
+    let order = 0;
+    for (const [code, featured, title, titleKm, desc, descKm] of demo) {
+      const c = await h.prepare('SELECT coupon_id FROM coupons WHERE code = ?').get(code);
+      if (!c) continue;
+      await h
+        .prepare(
+          `INSERT INTO offers (title, title_km, description, description_km, terms, terms_km, category,
+             is_featured, coupon_id, start_at, end_at, is_active, sort_order)
+           VALUES (?, ?, ?, ?, ?, ?, 'tickets', ?, ?, '2026-01-01', '2027-12-31', 1, ?)`
+        )
+        .run(title, titleKm, desc, descKm, terms, termsKm, featured, c.coupon_id, order++);
+    }
+  }
+
+  if (!hadBranches) {
+    const cinemas = await h.prepare('SELECT cinema_id, name, address FROM cinemas ORDER BY cinema_id').all();
+    let order = 0;
+    for (const c of cinemas) {
+      await h
+        .prepare('INSERT INTO branches (name, address, cinema_id, is_active, sort_order) VALUES (?, ?, ?, 1, ?)')
+        .run(c.name, c.address || '', c.cinema_id, order++);
+    }
+  }
 }
 
 // Routes call this synchronously; initDb() has already run at boot.

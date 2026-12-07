@@ -26,6 +26,8 @@ app.use('/api/popups', require('./routes/popups'));
 app.use('/api/bakong', require('./routes/bakong-route'));
 app.use('/api/images', require('./routes/images'));
 app.use('/api/coupons', require('./routes/coupons'));
+app.use('/api/offers', require('./routes/offers'));
+app.use('/api/branches', require('./routes/branches'));
 
 // One label used everywhere — health check, startup banner, error hints —
 // so all three always agree instead of drifting out of sync.
