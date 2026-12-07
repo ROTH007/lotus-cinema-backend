@@ -77,6 +77,9 @@ async function initDb() {
   // Popup tables: created automatically on the SQLite demo only.
   // Postgres (Neon) and Oracle use sql/promo_popups.*.sql, run by hand.
   if (!USE_ORACLE && !USE_POSTGRES) await ensurePromoPopupsSqlite(h);
+  // Google sign-in: users.google_id + nullable password_hash.
+  // SQLite demo only; Postgres (Neon) and Oracle use sql/google_auth.*.sql.
+  if (!USE_ORACLE && !USE_POSTGRES) await ensureGoogleAuthSqlite(h);
   return h;
 }
 
@@ -156,6 +159,63 @@ async function ensureFeaturedBanners(h) {
 }
 
 /*
+ * Google sign-in needs users.google_id and a password_hash that may be NULL
+ * (Google-only accounts have no password). SQLite can't drop NOT NULL, so an
+ * older database gets its users table rebuilt once, the way the SQLite docs
+ * describe: foreign keys off, copy into a new table, swap, check, back on.
+ * Rows (and their user_id) are copied unchanged, so bookings etc. still match.
+ */
+const USER_COLS = ['user_id', 'username', 'email', 'password_hash', 'role', 'full_name', 'phone', 'created_at'];
+async function ensureGoogleAuthSqlite(h) {
+  const raw = h._raw;
+  const cols = raw.prepare('PRAGMA table_info(users)').all();
+  const pw = cols.find((c) => c.name === 'password_hash');
+  const hasGoogle = cols.some((c) => c.name === 'google_id');
+  const unknown = cols.filter((c) => c.name !== 'google_id' && !USER_COLS.includes(c.name));
+
+  if (pw && pw.notnull) {
+    if (unknown.length) {
+      console.warn('  users table has unexpected columns; skipping the Google sign-in migration');
+      return;
+    }
+    const keep = USER_COLS.concat(hasGoogle ? ['google_id'] : []).join(', ');
+    raw.pragma('foreign_keys = OFF');
+    try {
+      raw.exec('BEGIN');
+      const seq = raw.prepare("SELECT seq FROM sqlite_sequence WHERE name = 'users'").get();
+      raw.exec(`
+        CREATE TABLE users_new (
+          user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+          username TEXT NOT NULL UNIQUE,
+          email TEXT NOT NULL UNIQUE,
+          password_hash TEXT,
+          role TEXT DEFAULT 'CUSTOMER',
+          full_name TEXT,
+          phone TEXT,
+          created_at TEXT DEFAULT (datetime('now')),
+          google_id TEXT
+        );
+        INSERT INTO users_new (${keep}) SELECT ${keep} FROM users;
+        DROP TABLE users;
+        ALTER TABLE users_new RENAME TO users;`);
+      if (seq) raw.prepare("UPDATE sqlite_sequence SET seq = ? WHERE name = 'users'").run(seq.seq);
+      const bad = raw.prepare('PRAGMA foreign_key_check').all();
+      if (bad.length) throw new Error('foreign key check failed after rebuilding users');
+      raw.exec('COMMIT');
+      console.log('  users table updated for Google sign-in');
+    } catch (e) {
+      if (raw.inTransaction) raw.exec('ROLLBACK');
+      throw e;
+    } finally {
+      raw.pragma('foreign_keys = ON');
+    }
+  } else if (!hasGoogle) {
+    raw.exec('ALTER TABLE users ADD COLUMN google_id TEXT');
+  }
+  raw.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id)');
+}
+
+/*
  * promo_popups + promo_popup_images — the homepage popup (Manager → Popup).
  * SQLite demo only; see sql/promo_popups.postgres.sql / .oracle.sql.
  * Dates are 'YYYY-MM-DD' text (whole days, Cambodia time), like show_date.
@@ -224,11 +284,12 @@ function createSchema() {
     user_id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
     email TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
+    password_hash TEXT,
     role TEXT DEFAULT 'CUSTOMER',
     full_name TEXT,
     phone TEXT,
-    created_at TEXT DEFAULT (datetime('now'))
+    created_at TEXT DEFAULT (datetime('now')),
+    google_id TEXT UNIQUE
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -398,11 +459,12 @@ async function createSchemaPg(handle) {
     user_id SERIAL PRIMARY KEY,
     username TEXT NOT NULL UNIQUE,
     email TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
+    password_hash TEXT,
     role TEXT DEFAULT 'CUSTOMER',
     full_name TEXT,
     phone TEXT,
-    created_at TEXT DEFAULT ${NOW}
+    created_at TEXT DEFAULT ${NOW},
+    google_id TEXT UNIQUE
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id SERIAL PRIMARY KEY,

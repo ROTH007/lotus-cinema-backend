@@ -1,5 +1,6 @@
 const express = require('express');
 const bcrypt = require('bcryptjs');
+const { OAuth2Client } = require('google-auth-library');
 const { getDb } = require('../db');
 const { sign, auth } = require('../config/auth');
 
@@ -38,8 +39,86 @@ router.post('/login', async (req, res) => {
   const user = await db
     .prepare('SELECT * FROM users WHERE email = ? OR username = ?')
     .get(email, email);
+  // Accounts created through Google sign-in have no password.
+  if (user && !user.password_hash)
+    return res.status(400).json({ error: 'Use Google sign-in for this account' });
   if (!user || !bcrypt.compareSync(password, user.password_hash))
     return res.status(401).json({ error: 'Wrong email or password' });
+  res.json({ token: sign(user), user: publicUser(user) });
+});
+
+// ---- Google sign-in ------------------------------------------------------
+// The browser gets an ID token from Google; we only trust it after checking
+// its signature, expiry, audience (our client id) and issuer.
+const googleClient = new OAuth2Client();
+const GOOGLE_ISSUERS = ['accounts.google.com', 'https://accounts.google.com'];
+const BAD_GOOGLE = 'Google sign-in failed. Please try again.';
+
+// username is NOT NULL UNIQUE, so derive one from the email's local part.
+async function freeUsername(db, email) {
+  let base = email.split('@')[0].toLowerCase().replace(/[^a-z0-9._-]/g, '').slice(0, 30);
+  if (base.length < 3) base = 'user';
+  for (let n = 0; n < 50; n++) {
+    const name = n === 0 ? base : `${base}${n + 1}`;
+    if (!(await db.prepare('SELECT 1 FROM users WHERE username = ?').get(name))) return name;
+  }
+  return `${base}${Date.now().toString(36)}`;
+}
+
+// POST /api/auth/google  { credential }  ->  same reply as /login
+router.post('/google', async (req, res) => {
+  const credential = req.body?.credential;
+  if (typeof credential !== 'string' || !credential.trim())
+    return res.status(400).json({ error: 'Google credential is required' });
+
+  const clientId = process.env.GOOGLE_CLIENT_ID;
+  // Without an audience the library would accept a token made for any app.
+  if (!clientId) return res.status(503).json({ error: 'Google sign-in is not set up on this server' });
+
+  let payload;
+  try {
+    const ticket = await googleClient.verifyIdToken({ idToken: credential, audience: clientId });
+    payload = ticket.getPayload();
+  } catch (e) {
+    // Couldn't reach Google for its keys: not the customer's fault, not a bad token.
+    if (e?.name === 'GaxiosError' || /ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN/.test(e?.code || ''))
+      return res.status(503).json({ error: 'Could not reach Google. Please try again.' });
+    return res.status(401).json({ error: BAD_GOOGLE });
+  }
+  if (!payload || payload.aud !== clientId || !GOOGLE_ISSUERS.includes(payload.iss) || !payload.sub)
+    return res.status(401).json({ error: BAD_GOOGLE });
+  if (payload.email_verified !== true || !payload.email)
+    return res.status(401).json({ error: 'Your Google email is not verified' });
+
+  const db = getDb();
+  const email = String(payload.email).toLowerCase();
+  const find = async () => {
+    const byGoogle = await db.prepare('SELECT * FROM users WHERE google_id = ?').get(payload.sub);
+    if (byGoogle) return byGoogle;
+    return db.prepare('SELECT * FROM users WHERE LOWER(email) = ?').get(email);
+  };
+
+  let user = await find();
+  if (user && user.google_id && user.google_id !== payload.sub)
+    return res.status(409).json({ error: 'This email is linked to a different Google account' });
+  if (user && !user.google_id) {
+    // Existing email/password account: Google vouches for the same email, so link it.
+    await db.prepare('UPDATE users SET google_id = ? WHERE user_id = ?').run(payload.sub, user.user_id);
+    user = await db.prepare('SELECT * FROM users WHERE user_id = ?').get(user.user_id);
+  }
+  if (!user) {
+    try {
+      const username = await freeUsername(db, email);
+      const info = await db
+        .prepare('INSERT INTO users (username,email,password_hash,role,full_name,google_id) VALUES (?,?,?,?,?,?)')
+        .run(username, email, null, 'CUSTOMER', payload.name || null, payload.sub);
+      user = await db.prepare('SELECT * FROM users WHERE user_id = ?').get(info.lastInsertRowid);
+    } catch (err) {
+      // Two sign-ins at once: the other request created the user first.
+      user = await find();
+      if (!user) throw err;
+    }
+  }
   res.json({ token: sign(user), user: publicUser(user) });
 });
 
