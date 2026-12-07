@@ -92,6 +92,11 @@ router.post('/google', async (req, res) => {
 
   const db = getDb();
   const email = String(payload.email).toLowerCase();
+  // Google profile photo (shown to the manager). Only a plain https link is kept.
+  const picture =
+    typeof payload.picture === 'string' && payload.picture.startsWith('https://') && payload.picture.length <= 500
+      ? payload.picture
+      : null;
   const find = async () => {
     const byGoogle = await db.prepare('SELECT * FROM users WHERE google_id = ?').get(payload.sub);
     if (byGoogle) return byGoogle;
@@ -103,15 +108,23 @@ router.post('/google', async (req, res) => {
     return res.status(409).json({ error: 'This email is linked to a different Google account' });
   if (user && !user.google_id) {
     // Existing email/password account: Google vouches for the same email, so link it.
-    await db.prepare('UPDATE users SET google_id = ? WHERE user_id = ?').run(payload.sub, user.user_id);
+    await db
+      .prepare('UPDATE users SET google_id = ?, picture_url = COALESCE(?, picture_url), full_name = COALESCE(full_name, ?) WHERE user_id = ?')
+      .run(payload.sub, picture, payload.name || null, user.user_id);
+    user = await db.prepare('SELECT * FROM users WHERE user_id = ?').get(user.user_id);
+  } else if (user && ((picture && picture !== user.picture_url) || (!user.full_name && payload.name))) {
+    // Keep the name/photo up to date with the Google account.
+    await db
+      .prepare('UPDATE users SET picture_url = COALESCE(?, picture_url), full_name = COALESCE(full_name, ?) WHERE user_id = ?')
+      .run(picture, payload.name || null, user.user_id);
     user = await db.prepare('SELECT * FROM users WHERE user_id = ?').get(user.user_id);
   }
   if (!user) {
     try {
       const username = await freeUsername(db, email);
       const info = await db
-        .prepare('INSERT INTO users (username,email,password_hash,role,full_name,google_id) VALUES (?,?,?,?,?,?)')
-        .run(username, email, null, 'CUSTOMER', payload.name || null, payload.sub);
+        .prepare('INSERT INTO users (username,email,password_hash,role,full_name,google_id,picture_url) VALUES (?,?,?,?,?,?,?)')
+        .run(username, email, null, 'CUSTOMER', payload.name || null, payload.sub, picture);
       user = await db.prepare('SELECT * FROM users WHERE user_id = ?').get(info.lastInsertRowid);
     } catch (err) {
       // Two sign-ins at once: the other request created the user first.

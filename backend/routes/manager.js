@@ -65,6 +65,24 @@ router.get('/dashboard', async (req, res) => {
   res.json({ totals, byMovie, byDay });
 });
 
+// GET /api/manager/customers  — everyone who signed up, with Google name/photo
+// (never returns password hashes or the Google id)
+router.get('/customers', async (req, res) => {
+  const db = getDb();
+  const rows = await db
+    .prepare(
+      `SELECT u.user_id, u.username, u.email, u.full_name, u.phone, u.role, u.created_at,
+              u.picture_url,
+              CASE WHEN u.google_id IS NOT NULL THEN 1 ELSE 0 END AS has_google,
+              CASE WHEN u.password_hash IS NOT NULL THEN 1 ELSE 0 END AS has_password,
+              (SELECT COUNT(*) FROM bookings b WHERE b.user_id = u.user_id) AS bookings
+       FROM users u
+       ORDER BY u.created_at DESC, u.user_id DESC`
+    )
+    .all();
+  res.json(rows);
+});
+
 // GET /api/manager/bookings  (all bookings)
 router.get('/bookings', async (req, res) => {
   const db = getDb();

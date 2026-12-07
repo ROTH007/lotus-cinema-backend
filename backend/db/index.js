@@ -172,19 +172,20 @@ async function ensureFeaturedBanners(h) {
  * Rows (and their user_id) are copied unchanged, so bookings etc. still match.
  */
 const USER_COLS = ['user_id', 'username', 'email', 'password_hash', 'role', 'full_name', 'phone', 'created_at'];
+const GOOGLE_COLS = ['google_id', 'picture_url']; // added later, may or may not exist yet
 async function ensureGoogleAuthSqlite(h) {
   const raw = h._raw;
   const cols = raw.prepare('PRAGMA table_info(users)').all();
   const pw = cols.find((c) => c.name === 'password_hash');
-  const hasGoogle = cols.some((c) => c.name === 'google_id');
-  const unknown = cols.filter((c) => c.name !== 'google_id' && !USER_COLS.includes(c.name));
+  const has = (n) => cols.some((c) => c.name === n);
+  const unknown = cols.filter((c) => !USER_COLS.includes(c.name) && !GOOGLE_COLS.includes(c.name));
 
   if (pw && pw.notnull) {
     if (unknown.length) {
       console.warn('  users table has unexpected columns; skipping the Google sign-in migration');
       return;
     }
-    const keep = USER_COLS.concat(hasGoogle ? ['google_id'] : []).join(', ');
+    const keep = USER_COLS.concat(GOOGLE_COLS.filter(has)).join(', ');
     raw.pragma('foreign_keys = OFF');
     try {
       raw.exec('BEGIN');
@@ -199,7 +200,8 @@ async function ensureGoogleAuthSqlite(h) {
           full_name TEXT,
           phone TEXT,
           created_at TEXT DEFAULT (datetime('now')),
-          google_id TEXT
+          google_id TEXT,
+          picture_url TEXT
         );
         INSERT INTO users_new (${keep}) SELECT ${keep} FROM users;
         DROP TABLE users;
@@ -215,9 +217,11 @@ async function ensureGoogleAuthSqlite(h) {
     } finally {
       raw.pragma('foreign_keys = ON');
     }
-  } else if (!hasGoogle) {
-    raw.exec('ALTER TABLE users ADD COLUMN google_id TEXT');
   }
+  // columns the (possibly just rebuilt) table is still missing
+  const now = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!now.includes('google_id')) raw.exec('ALTER TABLE users ADD COLUMN google_id TEXT');
+  if (!now.includes('picture_url')) raw.exec('ALTER TABLE users ADD COLUMN picture_url TEXT');
   raw.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id)');
 }
 
@@ -403,7 +407,8 @@ function createSchema() {
     full_name TEXT,
     phone TEXT,
     created_at TEXT DEFAULT (datetime('now')),
-    google_id TEXT UNIQUE
+    google_id TEXT UNIQUE,
+    picture_url TEXT
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -578,7 +583,8 @@ async function createSchemaPg(handle) {
     full_name TEXT,
     phone TEXT,
     created_at TEXT DEFAULT ${NOW},
-    google_id TEXT UNIQUE
+    google_id TEXT UNIQUE,
+    picture_url TEXT
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id SERIAL PRIMARY KEY,
