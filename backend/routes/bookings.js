@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../db');
 const { auth } = require('../config/auth');
+const { customerOnly } = require('../utils/bookingRole');
 const { buildKHQR, DEFAULT_TTL_MS } = require('../khqr');
 const bakong = require('../bakong');
 const { priceBooking } = require('../utils/pricing');
@@ -37,9 +38,10 @@ router.post('/quote', async (req, res) => {
   }
 });
 
+// Customers only: any other role gets 403 (see utils/bookingRole.js).
 // POST /api/bookings  { showtimeId, showSeatIds[], couponCode?, paymentMethod, food? }
 // An invalid, inactive or expired coupon is rejected (400), not ignored.
-router.post('/', auth, async (req, res) => {
+router.post('/', auth, customerOnly, async (req, res) => {
   const { showtimeId, showSeatIds, couponCode, paymentMethod, food } = req.body || {};
   const db = getDb();
 
