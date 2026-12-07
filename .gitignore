@@ -3,3 +3,7 @@ node_modules/
 db/lotus.db
 db/lotus.db-wal
 db/lotus.db-shm
+
+# credentials / generated files - never commit
+Google.json
+sql/lotus_oracle_seed.sql
