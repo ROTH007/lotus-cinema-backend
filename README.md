@@ -20,7 +20,7 @@ LotusCinema/
 │   ├── routes/                auth, movies, showtimes, bookings, favorites, manager
 │   ├── config/auth.js         JWT + role middleware
 │   └── db/                    Oracle connector + SQLite demo fallback
-└── frontend/               ← your React app, now database-driven
+└── lotus-cinema-frontend/lotus-cinema-frontend-real/   ← the React app (its own git repo)
     └── src/
         ├── api/client.js      all API calls live here
         ├── context/           AuthContext + LanguageContext
