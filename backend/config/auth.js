@@ -1,6 +1,11 @@
 const jwt = require('jsonwebtoken');
 
-const SECRET = process.env.JWT_SECRET || 'lotus-cinema-dev-secret-change-me';
+// No fallback secret, in any environment: refuse to start without one.
+const SECRET = (process.env.JWT_SECRET || '').trim();
+if (!SECRET) {
+  console.error('JWT_SECRET is not set. Set it in the environment and restart.');
+  process.exit(1);
+}
 
 function sign(user) {
   return jwt.sign(
