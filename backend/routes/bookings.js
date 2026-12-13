@@ -6,6 +6,7 @@ const { buildKHQR, DEFAULT_TTL_MS } = require('../khqr');
 const bakong = require('../bakong');
 const { canCancel, loadCancelData, CANCEL_BLOCKED, CANCEL_BLOCKED_MESSAGE } = require('../kiosk/cancelGuard');
 const { priceBooking } = require('../utils/pricing');
+const { recordPayment } = require('../kiosk/verification');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -133,6 +134,9 @@ router.post('/', auth, customerOnly, async (req, res) => {
         status: bookingStatus, paymentStatus, expiresAt,
       };
     })();
+
+    // Bakong off: saved as paid at once. Recorded on test (sandbox) servers only.
+    if (!bakong.enabled() && result.paymentStatus === 'PAID') await recordPayment(db, result.bookingId, { source: 'SANDBOX' });
 
     res.json(result);
   } catch (e) {

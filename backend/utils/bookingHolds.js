@@ -12,6 +12,7 @@
  * amount, currency and receiving account match.
  */
 const bakong = require('../bakong');
+const { recordPayment } = require('../kiosk/verification');
 
 const nowIso = () => new Date().toISOString();
 
@@ -68,6 +69,9 @@ async function settle(db, row) {
   if (result.found) {
     if (matches(result.data, row)) {
       await confirm(db, row.booking_id);
+      await recordPayment(db, row.booking_id, {
+        observed: Number(result.data.amount), md5: result.md5 || null, tx: result.data.hash || null,
+      });
       return 'PAID';
     }
     console.warn(`Bakong: payment found for booking ${row.booking_id} but amount/currency/account did not match; left PENDING.`);

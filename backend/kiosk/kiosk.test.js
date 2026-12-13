@@ -1,4 +1,4 @@
-// Pure-logic tests: no database, no network, no .env.
+// No network, no .env. The payment tests use an in-memory SQLite database.
 const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
@@ -148,4 +148,86 @@ test('only Ed25519 public keys are accepted', () => {
   assert.strictEqual(K.isEd25519(keys.publicKey), true);
   assert.strictEqual(K.isEd25519(crypto.generateKeyPairSync('rsa', { modulusLength: 2048, ...pem }).publicKey), false);
   assert.strictEqual(K.isEd25519('nonsense'), false);
+});
+
+/* ---------------- payment verification rows ---------------- */
+
+const Database = require('better-sqlite3');
+const bakong = require('../bakong');
+const { settle } = require('../utils/bookingHolds');
+const { recordPayment } = require('./verification');
+const { tables } = require('./schema');
+
+function paidDb({ status = 'PENDING' } = {}) {
+  const raw = new Database(':memory:');
+  raw.pragma('foreign_keys = OFF');
+  raw.exec(`CREATE TABLE bookings (booking_id INTEGER PRIMARY KEY, status TEXT);
+    CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, booking_id INTEGER, method TEXT, amount REAL, payment_status TEXT);`);
+  raw.exec(tables('INTEGER PRIMARY KEY AUTOINCREMENT'));
+  raw.prepare('INSERT INTO bookings VALUES (1, ?)').run(status);
+  raw.prepare("INSERT INTO payments VALUES (7, 1, 'KHQR', 5, ?)").run(status === 'PENDING' ? 'PENDING' : 'PAID');
+  return {
+    raw,
+    prepare: (sql) => raw.prepare(sql),
+    transaction: (fn) => async () => fn(),
+    rows: () => raw.prepare('SELECT * FROM payment_verifications').all(),
+  };
+}
+
+function withEnv(t, env) {
+  const keys = ['KIOSK_ENABLED_SERVER', 'KIOSK_TOKEN_PEPPER', 'BAKONG_MODE', 'BAKONG_ENV'];
+  const saved = keys.map((k) => [k, process.env[k]]);
+  const set = (k, v) => (v === undefined ? delete process.env[k] : (process.env[k] = v));
+  keys.forEach((k) => set(k, env[k]));
+  t.after(() => saved.forEach(([k, v]) => set(k, v)));
+}
+
+const ON = { KIOSK_ENABLED_SERVER: 'true', KIOSK_TOKEN_PEPPER: 'test-pepper' };
+
+function bakongSays(t) {
+  t.mock.method(bakong, 'checkTransactionByMd5', async () => ({ found: true, md5: 'abc', data: { amount: 5, currency: 'USD', hash: 'tx1' } }));
+}
+const row = { booking_id: 1, amount: 5, khqr_string: 'qr' };
+const paymentStatus = (db) => db.raw.prepare('SELECT payment_status FROM payments').get().payment_status;
+
+test('payment: a confirmed Bakong payment creates one binding row', async (t) => {
+  withEnv(t, ON);
+  bakongSays(t);
+  const db = paidDb();
+  assert.strictEqual(await settle(db, row), 'PAID');
+  const [v] = db.rows();
+  assert.deepStrictEqual([v.source, v.result, v.is_binding, v.observed_amount, v.tx_hash, v.payment_id], ['BAKONG', 'VERIFIED', 1, 5, 'tx1', 7]);
+});
+
+test('payment: no row when the kiosk is off', async (t) => {
+  withEnv(t, { KIOSK_TOKEN_PEPPER: 'test-pepper', BAKONG_MODE: 'sandbox' });
+  bakongSays(t);
+  const db = paidDb();
+  assert.strictEqual(await settle(db, row), 'PAID');
+  await recordPayment(db, 1, { source: 'SANDBOX' });
+  assert.strictEqual(db.rows().length, 0);
+});
+
+test('payment: a SANDBOX row only when BAKONG_MODE is sandbox', async (t) => {
+  for (const [env, count] of [
+    [ON, 0],
+    [{ ...ON, BAKONG_MODE: 'live' }, 0],
+    [{ ...ON, BAKONG_MODE: 'sandbox', BAKONG_ENV: 'production' }, 0],
+    [{ ...ON, BAKONG_MODE: 'sandbox' }, 1],
+  ]) {
+    withEnv(t, env);
+    const db = paidDb({ status: 'CONFIRMED' });
+    await recordPayment(db, 1, { source: 'SANDBOX' });
+    assert.strictEqual(db.rows().length, count, JSON.stringify(env));
+  }
+});
+
+test('payment: a failed insert does not break the payment', async (t) => {
+  withEnv(t, ON);
+  bakongSays(t);
+  t.mock.method(console, 'error', () => {});
+  const db = paidDb();
+  db.raw.exec('DROP TABLE payment_verifications');
+  assert.strictEqual(await settle(db, row), 'PAID');
+  assert.strictEqual(paymentStatus(db), 'PAID');
 });

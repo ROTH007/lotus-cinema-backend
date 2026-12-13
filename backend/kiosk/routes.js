@@ -10,12 +10,12 @@ const { asyncRouter } = require('../utils/asyncHandler');
 const { matches } = require('../utils/bookingHolds');
 const bakong = require('../bakong');
 const K = require('./crypto');
+const { sandbox, insertVerification: addVerification } = require('./verification');
 const { judge, showStart, expiry } = require('./judge');
 const state = require('./printState');
 
 const PEPPER = process.env.KIOSK_TOKEN_PEPPER;
 // Test-only switches. Both stay off in production.
-const sandbox = () => process.env.BAKONG_MODE === 'sandbox' && process.env.BAKONG_ENV !== 'production';
 const allowMockPrinter = () => process.env.KIOSK_ALLOW_MOCK_PRINTER === 'true';
 
 const router = asyncRouter(express.Router());
@@ -84,18 +84,6 @@ async function ticketView(db, b) {
 
 const flagged = async (db, bookingId) =>
   !!(await db.prepare("SELECT verification_id FROM payment_verifications WHERE booking_id = ? AND review_status = 'REVIEW_REQUIRED'").get(bookingId));
-
-async function addVerification(db, b, row) {
-  const v = { source: 'BAKONG', result: 'VERIFIED', observed: null, md5: null, tx: null, for: 'ISSUE', binding: 0, review: 'NONE', trigger: null, ...row };
-  const info = await db
-    .prepare(
-      `INSERT INTO payment_verifications (booking_id,payment_id,source,result,expected_amount,observed_amount,currency,bakong_md5,tx_hash,checked_at,checked_for,is_binding,review_status,review_flagged_at,review_trigger)
-       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
-    )
-    .run(b.booking_id, b.payment_id, v.source, v.result, b.amount, v.observed, 'USD', v.md5, v.tx, nowIso(), v.for, v.binding, v.review,
-      v.review === 'REVIEW_REQUIRED' ? nowIso() : null, v.trigger);
-  return info.lastInsertRowid;
-}
 
 // A SANDBOX verification counts only while the server itself is in sandbox mode.
 const binding = async (db, bookingId) => {
