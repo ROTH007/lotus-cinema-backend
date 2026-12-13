@@ -29,6 +29,12 @@ app.use('/api/coupons', require('./routes/coupons'));
 app.use('/api/offers', require('./routes/offers'));
 app.use('/api/branches', require('./routes/branches'));
 
+// Kiosk Phase 2: off unless KIOSK_ENABLED_SERVER=true, and never without the token pepper.
+if (process.env.KIOSK_ENABLED_SERVER === 'true') {
+  if (process.env.KIOSK_TOKEN_PEPPER) app.use(require('./kiosk/routes'));
+  else console.error('Kiosk is NOT enabled: KIOSK_TOKEN_PEPPER is not set.');
+}
+
 // One label used everywhere — health check, startup banner, error hints —
 // so all three always agree instead of drifting out of sync.
 const mode = USE_ORACLE ? 'oracle' : USE_POSTGRES ? 'postgres' : 'sqlite-demo';

@@ -7,7 +7,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "check": "node check-oracle.js"
+    "check": "node check-oracle.js",
+    "test": "node --test kiosk/kiosk.test.js ../kiosk-agent/agent.test.js"
   },
   "dependencies": {
     "bakong-khqr": "1.0.20",

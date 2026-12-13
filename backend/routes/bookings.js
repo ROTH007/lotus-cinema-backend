@@ -4,6 +4,7 @@ const { auth } = require('../config/auth');
 const { customerOnly } = require('../utils/bookingRole');
 const { buildKHQR, DEFAULT_TTL_MS } = require('../khqr');
 const bakong = require('../bakong');
+const { canCancel, loadCancelData, CANCEL_BLOCKED, CANCEL_BLOCKED_MESSAGE } = require('../kiosk/cancelGuard');
 const { priceBooking } = require('../utils/pricing');
 
 const { asyncRouter } = require('../utils/asyncHandler');
@@ -223,10 +224,24 @@ router.post('/:id/cancel', auth, async (req, res) => {
   if (!b) return res.status(404).json({ error: 'Booking not found' });
   if (b.status === 'CANCELLED') return res.json({ ok: true });
 
+  const blocked = () => res.status(409).json({ error: CANCEL_BLOCKED_MESSAGE, code: CANCEL_BLOCKED });
+  let data;
+  try {
+    data = await loadCancelData(db, b);
+  } catch (e) {
+    console.error('Cancel check failed:', e.message); // unverifiable -> blocked
+    return blocked();
+  }
+  if (!canCancel(data)) return blocked();
+
+  let cancelled = false;
   await db.transaction(async () => {
-    await db
-      .prepare("UPDATE bookings SET status='CANCELLED' WHERE booking_id=?")
-      .run(b.booking_id);
+    // only if the status is still the one just checked (a payment may land in between)
+    const r = await db
+      .prepare("UPDATE bookings SET status='CANCELLED' WHERE booking_id=? AND status=?")
+      .run(b.booking_id, b.status);
+    if (r.changes !== 1) return;
+    cancelled = true;
     // free the seats
     await db
       .prepare(
@@ -239,6 +254,7 @@ router.post('/:id/cancel', auth, async (req, res) => {
     await db.prepare('DELETE FROM tickets WHERE booking_id=?').run(b.booking_id);
     await db.prepare('DELETE FROM booking_seats WHERE booking_id=?').run(b.booking_id);
   })();
+  if (!cancelled) return blocked();
   res.json({ ok: true });
 });
 
