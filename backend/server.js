@@ -84,8 +84,6 @@ initDb()
 
     app.listen(PORT, () => {
       console.log(`\n🪷  Lotus Cinema API  →  http://localhost:${PORT}   [${modeLabel}]`);
-      console.log(`\n   Manager login:   manager@lotus.com  /  manager123`);
-      console.log(`   Customer login:  sophea@mail.com    /  user123\n`);
     });
   })
   .catch((e) => {
