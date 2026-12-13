@@ -86,6 +86,11 @@ async function initDb() {
   // Google sign-in: users.google_id + nullable password_hash.
   // SQLite demo only; Postgres (Neon) and Oracle use sql/google_auth.*.sql.
   if (!USE_ORACLE && !USE_POSTGRES) await ensureGoogleAuthSqlite(h);
+  // Kiosk Phase 2 tables: SQLite demo only. Postgres uses sql/kiosk_phase2.postgres.sql, run by hand.
+  if (!USE_ORACLE && !USE_POSTGRES) {
+    const kiosk = require('../kiosk/schema');
+    await h.exec(kiosk.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + kiosk.SQLITE_TRIGGERS);
+  }
   return h;
 }
 
