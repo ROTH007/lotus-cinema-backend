@@ -43,6 +43,7 @@ const toPublic = (r) => ({
   hoursKm: r.hours_km || r.hours || '',
   image: r.image_url || '',
   mapUrl: r.map_url || '',
+  cinemaId: r.cinema_id ? Number(r.cinema_id) : null, // matches halls to the branch
 });
 
 const toManager = (r) => ({

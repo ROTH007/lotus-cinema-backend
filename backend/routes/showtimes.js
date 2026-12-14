@@ -43,7 +43,7 @@ router.get('/meta/halls', auth, managerOnly, async (req, res) => {
   const db = getDb();
   const rows = await db
     .prepare(
-      `SELECT h.hall_id, h.hall_name, h.hall_type, h.floor, h.capacity, c.name AS cinema
+      `SELECT h.hall_id, h.hall_name, h.hall_type, h.floor, h.capacity, h.cinema_id, c.name AS cinema
        FROM halls h JOIN cinemas c ON c.cinema_id = h.cinema_id
        ORDER BY h.floor, c.name, h.hall_name`
     )
@@ -164,11 +164,26 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
   res.json({ ok: true });
 });
 
+const WRONG_HALL = 'សាលនេះមិនមែនជារបស់សាខាដែលបានជ្រើសរើសទេ។';
+
+// True when the client named a branch or a cinema and the hall is not in it.
+async function hallOutside(db, hallId, branchId, cinemaId) {
+  if (branchId === undefined && cinemaId === undefined) return false;
+  const hall = await db.prepare('SELECT cinema_id FROM halls WHERE hall_id = ?').get(hallId);
+  if (!hall) return true;
+  if (cinemaId !== undefined && Number(hall.cinema_id) !== Number(cinemaId)) return true;
+  if (branchId === undefined) return false;
+  const branch = await db.prepare('SELECT cinema_id FROM branches WHERE branch_id = ? AND is_active = 1').get(Number(branchId) || 0);
+  return !branch || Number(hall.cinema_id) !== Number(branch.cinema_id);
+}
+
 // POST /api/showtimes  (manager creates a showtime + seat map)
 router.post('/', auth, managerOnly, async (req, res) => {
-  const { movieId, hallId, date, time, basePrice, screenType } = req.body || {};
+  const { movieId, hallId, date, time, basePrice, screenType, branchId, cinemaId } = req.body || {};
   if (!movieId || !hallId || !date || !time)
     return res.status(400).json({ error: 'movieId, hallId, date and time are required' });
+  if (await hallOutside(getDb(), hallId, branchId, cinemaId))
+    return res.status(400).json({ error: WRONG_HALL });
   const id = await createShowtime(movieId, hallId, date, time, Number(basePrice) || 6, screenType || '2D');
   res.json({ showtimeId: id });
 });
