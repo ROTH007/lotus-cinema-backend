@@ -4,7 +4,7 @@ const { auth, managerOnly } = require('../config/auth');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const { hasStarted } = require('../utils/showtimeStart');
-const { branchesByCinema } = require('../utils/showtimeBranch');
+const { branchesByCinema, closedCinemas } = require('../utils/showtimeBranch');
 const router = asyncRouter(express.Router());
 
 // attach genres array to a movie row
@@ -108,10 +108,11 @@ router.get('/:id', async (req, res) => {
     .get(req.params.id);
 
   const branches = await branchesByCinema(db);
+  const closed = await closedCinemas(db); // switched-off branches sell nothing
 
   res.json({
     ...(await withGenres(db, movie)),
-    showtimes: showtimes.map((s) => ({
+    showtimes: showtimes.filter((s) => !closed.has(Number(s.cinema_id))).map((s) => ({
       ...s,
       started: hasStarted(s),
       branch: branches.get(Number(s.cinema_id)) || null,

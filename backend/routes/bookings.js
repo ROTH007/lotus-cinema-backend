@@ -8,7 +8,7 @@ const { canCancel, loadCancelData, CANCEL_BLOCKED, CANCEL_BLOCKED_MESSAGE } = re
 const { priceBooking } = require('../utils/pricing');
 const { hasStarted, SHOWTIME_STARTED, SHOWTIME_STARTED_MESSAGE } = require('../utils/showtimeStart');
 const { recordPayment } = require('../kiosk/verification');
-const { branchesByCinema } = require('../utils/showtimeBranch');
+const { branchesByCinema, closedCinemas } = require('../utils/showtimeBranch');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -50,6 +50,16 @@ router.post('/', auth, customerOnly, async (req, res) => {
   const db = getDb();
 
   try {
+    // Before the transaction: on Postgres a failed query (no branches table) would poison it.
+    const closed = await closedCinemas(db);
+    if (closed.size && showtimeId) {
+      const hall = await db
+        .prepare('SELECT h.cinema_id FROM showtimes st JOIN halls h ON h.hall_id = st.hall_id WHERE st.showtime_id = ?')
+        .get(showtimeId);
+      if (hall && closed.has(Number(hall.cinema_id)))
+        return res.status(409).json({ error: 'សាខានេះមិនបើកសម្រាប់កក់ទេ', code: 'BRANCH_INACTIVE' });
+    }
+
     const result = await db.transaction(async () => {
       // No new booking or seat hold once the show has started. Payments already held are not re-checked.
       const show = showtimeId && (await db.prepare('SELECT show_date, start_time FROM showtimes WHERE showtime_id = ?').get(showtimeId));

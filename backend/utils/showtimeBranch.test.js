@@ -86,10 +86,10 @@ async function api(t, path, body) {
 
 const ONE = { id: 7, name: 'Branch One', nameKm: 'Branch One', address: 'Street 1', addressKm: 'Street 1', mapUrl: 'https://maps.example/1' };
 
-test('branch: each showtime carries its own active branch; an inactive one is not sent', async (t) => {
+test('branch: each showtime carries its own active branch; an inactive one is not listed', async (t) => {
   db = testDb();
   const { showtimes: list } = await api(t, '/movies/1');
-  assert.deepStrictEqual(list.map((s) => [s.showtime_id, s.cinema_id, s.branch]), [[10, 1, ONE], [20, 2, null]]);
+  assert.deepStrictEqual(list.map((s) => [s.showtime_id, s.cinema_id, s.branch]), [[10, 1, ONE]]);
   const seatMap = await api(t, '/showtimes/10/seats');
   assert.deepStrictEqual([seatMap.showtime.cinema_id, seatMap.showtime.branch], [1, ONE]);
 });

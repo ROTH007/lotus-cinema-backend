@@ -1,0 +1,151 @@
+// Overlap and inactive-branch rules on the real routes, in-memory SQLite. No network, no .env.
+const test = require('node:test');
+const assert = require('node:assert');
+const Database = require('better-sqlite3');
+const express = require('express');
+
+process.env.JWT_SECRET ||= 'test-only-secret';
+let db;
+let created;
+require.cache[require.resolve('../db')] = {
+  exports: { getDb: () => db, createShowtime: async (...a) => created.push(a) && 99 },
+};
+
+const { sign } = require('../config/auth');
+const movies = require('../routes/movies');
+const showtimes = require('../routes/showtimes');
+const bookings = require('../routes/bookings');
+
+const DAY = '2999-01-01';
+
+// Cinema 1: active branch. Cinema 2: inactive branch. Cinema 3: no branch.
+// Movie 1 runs 2h (so 19:00 occupies the hall until 21:15). Movie 2 plays only at the inactive cinema.
+function testDb({ withBranches = true } = {}) {
+  const raw = new Database(':memory:');
+  raw.exec(`CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, tagline TEXT, overview TEXT,
+      release_year INTEGER, release_date TEXT, runtime TEXT, rating REAL, language TEXT, production TEXT,
+      base_price REAL, poster_url TEXT, banner_url TEXT, trailer_url TEXT, status TEXT);
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT);
+    CREATE TABLE genres (genre_id INTEGER PRIMARY KEY, genre_name TEXT, genre_name_km TEXT);
+    CREATE TABLE movie_genres (movie_id INTEGER, genre_id INTEGER);
+    CREATE TABLE reviews (user_id INTEGER, movie_id INTEGER, stars INTEGER, review_text TEXT, created_at TEXT);
+    CREATE TABLE cities (city_id INTEGER PRIMARY KEY, city_name TEXT);
+    CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, city_id INTEGER, name TEXT);
+    CREATE TABLE halls (hall_id INTEGER PRIMARY KEY, cinema_id INTEGER, hall_name TEXT, hall_type TEXT, floor INTEGER, capacity INTEGER);
+    CREATE TABLE showtimes (showtime_id INTEGER PRIMARY KEY, movie_id INTEGER, hall_id INTEGER, show_date TEXT,
+      start_time TEXT, base_price REAL, screen_type TEXT);
+    CREATE TABLE show_seats (show_seat_id INTEGER PRIMARY KEY, showtime_id INTEGER, seat_id INTEGER, status TEXT, price REAL);
+    CREATE TABLE bookings (booking_id INTEGER PRIMARY KEY, booking_ref TEXT, user_id INTEGER, showtime_id INTEGER,
+      coupon_id INTEGER, subtotal REAL, discount REAL, total_price REAL, status TEXT);
+    CREATE TABLE booking_seats (booking_seat_id INTEGER PRIMARY KEY, booking_id INTEGER, show_seat_id INTEGER UNIQUE);
+    CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY, booking_id INTEGER, booking_seat_id INTEGER, qr_code TEXT);
+    CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, booking_id INTEGER, method TEXT, txn_ref TEXT, amount REAL,
+      khqr_string TEXT, payment_status TEXT, expires_at TEXT);
+    INSERT INTO users VALUES (1, 'u', 'CUSTOMER');
+    INSERT INTO movies (movie_id, title, runtime, status) VALUES (1, 'M', '2h', 'NOW_SHOWING'), (2, 'Closed only', '2h', 'NOW_SHOWING');
+    INSERT INTO cities VALUES (1, 'PP');
+    INSERT INTO cinemas VALUES (1, 1, 'One'), (2, 1, 'Two'), (3, 1, 'Three');
+    INSERT INTO halls VALUES (11, 1, 'A', 'STANDARD', 1, 10), (12, 1, 'B', 'STANDARD', 1, 10),
+      (22, 2, 'C', 'STANDARD', 1, 10), (33, 3, 'D', 'STANDARD', 1, 10);
+    INSERT INTO showtimes VALUES (1, 1, 11, '${DAY}', '19:00', 5, '2D'), (2, 1, 22, '${DAY}', '19:00', 5, '2D'),
+      (3, 2, 22, '${DAY}', '14:00', 5, '2D'), (4, 1, 33, '${DAY}', '19:00', 5, '2D');
+    INSERT INTO show_seats VALUES (101, 1, 1, 'AVAILABLE', 5), (102, 2, 1, 'AVAILABLE', 5), (104, 4, 1, 'AVAILABLE', 5);`);
+  if (withBranches)
+    raw.exec(`CREATE TABLE branches (branch_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, address TEXT, address_km TEXT,
+        map_url TEXT, cinema_id INTEGER, is_active INTEGER, sort_order INTEGER);
+      INSERT INTO branches (branch_id, name, address, cinema_id, is_active, sort_order) VALUES (7, 'Open', 'x', 1, 1, 0), (8, 'Closed', 'x', 2, 0, 1);`);
+  return {
+    raw,
+    prepare: (sql) => raw.prepare(sql),
+    transaction: (fn) => async () => {
+      raw.exec('BEGIN');
+      try {
+        const r = await fn();
+        raw.exec('COMMIT');
+        return r;
+      } catch (e) {
+        raw.exec('ROLLBACK');
+        throw e;
+      }
+    },
+  };
+}
+
+async function call(t, path, body, options) {
+  db = testDb(options);
+  created = [];
+  const app = express();
+  app.use(express.json());
+  app.use('/movies', movies);
+  app.use('/showtimes', showtimes);
+  app.use('/bookings', bookings);
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  t.after(() => server.close());
+  const role = path === '/showtimes' ? 'MANAGER' : 'CUSTOMER';
+  const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sign({ user_id: 1, username: 'u', role })}` },
+    body: body && JSON.stringify(body),
+  });
+  return { status: res.status, body: await res.json() };
+}
+
+const create = (t, time, hallId = 11) => call(t, '/showtimes', { movieId: 1, hallId, date: DAY, time });
+
+// existing show in hall 11: 19:00 - 21:15 including cleaning
+for (const [name, time, hallId] of [
+  ['before, ending with cleaning exactly at the start', '16:45'],
+  ['after the cleaning buffer', '21:15'],
+  ['at the same time in another hall', '19:00', 12],
+]) {
+  test(`overlap: accepted ${name}`, async (t) => {
+    const r = await create(t, time, hallId);
+    assert.deepStrictEqual([r.status, created.length], [200, 1], JSON.stringify(r.body));
+  });
+}
+
+for (const [name, time] of [
+  ['running into the start', '18:00'],
+  ['starting before the end', '20:00'],
+  ['starting at the same time', '19:00'],
+  ['back to back, inside the cleaning buffer', '21:00'],
+  ['ending less than 15 minutes before the start', '16:46'],
+]) {
+  test(`overlap: rejected ${name}`, async (t) => {
+    const r = await create(t, time);
+    assert.deepStrictEqual([r.status, r.body.code, r.body.error, created.length],
+      [409, 'SHOWTIME_OVERLAP', 'ម៉ោងនេះជាន់គ្នាជាមួយការបញ្ចាំងផ្សេងក្នុងសាលាដដែល', 0]);
+  });
+}
+
+test('overlap: an unreadable time is refused, not let past the check', async (t) => {
+  const r = await create(t, '19:00:00');
+  assert.deepStrictEqual([r.status, created.length], [400, 0]);
+});
+
+const book = (t, showtimeId, seat, options) => call(t, '/bookings', { showtimeId, showSeatIds: [seat] }, options);
+
+test('inactive branch: booking is rejected and nothing is written', async (t) => {
+  const r = await book(t, 2, 102);
+  assert.deepStrictEqual([r.status, r.body.code, r.body.error], [409, 'BRANCH_INACTIVE', 'សាខានេះមិនបើកសម្រាប់កក់ទេ']);
+  assert.strictEqual(db.raw.prepare('SELECT COUNT(*) AS n FROM bookings').get().n, 0);
+});
+
+for (const [name, showtimeId, seat, options] of [
+  ['an active branch', 1, 101],
+  ['a cinema with no linked branch', 4, 104],
+  ['a database without the branches table', 2, 102, { withBranches: false }],
+]) {
+  test(`inactive branch: booking is accepted for ${name}`, async (t) => {
+    const r = await book(t, showtimeId, seat, options);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+  });
+}
+
+test('inactive branch: its showtimes are not listed, so a movie only there drops off the homepage', async (t) => {
+  // the homepage reads these two: per-day movie list, and each movie's showtimes
+  const day = await call(t, `/showtimes/by-date/${DAY}`);
+  assert.deepStrictEqual(day.body.map((m) => [m.id, m.showCount]), [[1, 2]]);
+  assert.deepStrictEqual((await call(t, '/movies/1')).body.showtimes.map((s) => s.showtime_id).sort(), [1, 4]);
+  assert.deepStrictEqual((await call(t, '/movies/2')).body.showtimes, []);
+});

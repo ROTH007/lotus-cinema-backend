@@ -2,7 +2,8 @@ const express = require('express');
 const { getDb, createShowtime } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 const { hasStarted } = require('../utils/showtimeStart');
-const { branchesByCinema } = require('../utils/showtimeBranch');
+const { branchesByCinema, closedCinemas } = require('../utils/showtimeBranch');
+const { showStart, parseRuntime } = require('../kiosk/judge');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -55,6 +56,10 @@ router.get('/meta/halls', auth, managerOnly, async (req, res) => {
 // Public: powers the "Now Showing" date strip on the homepage.
 router.get('/by-date/:date', async (req, res) => {
   const db = getDb();
+  const closed = [...(await closedCinemas(db))];
+  const openHalls = closed.length
+    ? `AND st.hall_id NOT IN (SELECT hall_id FROM halls WHERE cinema_id IN (${closed.map(() => '?').join(',')}))`
+    : '';
   const rows = await db
     .prepare(
       // Aliases are lower_snake_case on purpose: the Oracle adapter
@@ -68,12 +73,12 @@ router.get('/by-date/:date', async (req, res) => {
               MIN(st.base_price) AS from_price
        FROM movies m
        JOIN showtimes st ON st.movie_id = m.movie_id
-       WHERE st.show_date = ? AND m.status <> 'ARCHIVED'
+       WHERE st.show_date = ? AND m.status <> 'ARCHIVED' ${openHalls}
        GROUP BY m.movie_id, m.title, m.title_km, m.poster_url, m.rating,
                 m.runtime, m.release_year, m.status
        ORDER BY m.title`
     )
-    .all(req.params.date);
+    .all(req.params.date, ...closed);
 
   res.json(
     rows.map((r) => ({
@@ -177,6 +182,29 @@ async function hallOutside(db, hallId, branchId, cinemaId) {
   return !branch || Number(hall.cinema_id) !== Number(branch.cinema_id);
 }
 
+const CLEANING_MIN = 15;
+const OVERLAP_MESSAGE = 'ម៉ោងនេះជាន់គ្នាជាមួយការបញ្ចាំងផ្សេងក្នុងសាលាដដែល';
+
+// Does the hall have a show on this date whose time (runtime + cleaning) crosses the new one?
+// An unreadable runtime counts as long (parseRuntime's fallback).
+// shortcut: same show_date only, and two requests at the very same moment can both pass;
+// covering past-midnight shows or that race needs an end time and a database constraint.
+async function overlaps(db, movieId, hallId, date, start) {
+  const end = (from, runtime) => from + (parseRuntime(runtime).minutes + CLEANING_MIN) * 60_000;
+  const movie = await db.prepare('SELECT runtime FROM movies WHERE movie_id = ?').get(movieId);
+  const newEnd = end(start, movie?.runtime);
+  const others = await db
+    .prepare(
+      `SELECT st.start_time, m.runtime FROM showtimes st JOIN movies m ON m.movie_id = st.movie_id
+       WHERE st.hall_id = ? AND st.show_date = ?`
+    )
+    .all(hallId, date);
+  return others.some((o) => {
+    const other = showStart(String(date), String(o.start_time));
+    return other !== null && start < end(other, o.runtime) && other < newEnd;
+  });
+}
+
 // POST /api/showtimes  (manager creates a showtime + seat map)
 router.post('/', auth, managerOnly, async (req, res) => {
   const { movieId, hallId, date, time, basePrice, screenType, branchId, cinemaId } = req.body || {};
@@ -184,6 +212,10 @@ router.post('/', auth, managerOnly, async (req, res) => {
     return res.status(400).json({ error: 'movieId, hallId, date and time are required' });
   if (await hallOutside(getDb(), hallId, branchId, cinemaId))
     return res.status(400).json({ error: WRONG_HALL });
+  const start = showStart(String(date), String(time));
+  if (start === null) return res.status(400).json({ error: 'date must be YYYY-MM-DD and time HH:MM' });
+  if (await overlaps(getDb(), movieId, hallId, date, start))
+    return res.status(409).json({ error: OVERLAP_MESSAGE, code: 'SHOWTIME_OVERLAP' });
   const id = await createShowtime(movieId, hallId, date, time, Number(basePrice) || 6, screenType || '2D');
   res.json({ showtimeId: id });
 });

@@ -31,4 +31,17 @@ async function branchesByCinema(db) {
   return map;
 }
 
-module.exports = { branchesByCinema };
+// Cinemas whose linked branches are all switched off. A cinema with no linked branch stays open.
+async function closedCinemas(db) {
+  try {
+    const rows = await db
+      .prepare('SELECT cinema_id FROM branches WHERE cinema_id IS NOT NULL GROUP BY cinema_id HAVING MAX(is_active) = 0')
+      .all();
+    return new Set(rows.map((r) => Number(r.cinema_id)));
+  } catch (e) {
+    if (isMissingTable(e)) return new Set();
+    throw e;
+  }
+}
+
+module.exports = { branchesByCinema, closedCinemas };
