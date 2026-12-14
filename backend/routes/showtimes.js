@@ -156,10 +156,46 @@ router.delete('/:id', auth, managerOnly, async (req, res) => {
   res.json({ ok: true });
 });
 
+const CLEANING_MIN = 15;
+const OVERLAP = { error: 'ម៉ោងនេះជាន់គ្នាជាមួយការបញ្ចាំងផ្សេងក្នុងសាលាដដែល', code: 'SHOWTIME_OVERLAP' };
+const IN_PAST = { error: 'មិនអាចកំណត់ការបញ្ចាំងក្នុងពេលកន្លងមកបានទេ', code: 'SHOWTIME_IN_PAST' };
+const BAD_TIME = { error: 'date must be YYYY-MM-DD and time HH:MM' };
+
+// Does the hall have a show on this date whose time (runtime + cleaning) crosses the new one?
+// An unreadable runtime counts as long (parseRuntime's fallback).
+// shortcut: same show_date only, and two requests at the very same moment can both pass;
+// covering past-midnight shows or that race needs an end time and a database constraint.
+async function overlaps(db, movieId, hallId, date, start, exceptId = 0) {
+  const end = (from, runtime) => from + (parseRuntime(runtime).minutes + CLEANING_MIN) * 60_000;
+  const movie = await db.prepare('SELECT runtime FROM movies WHERE movie_id = ?').get(movieId);
+  const newEnd = end(start, movie?.runtime);
+  const others = await db
+    .prepare(
+      `SELECT st.start_time, m.runtime FROM showtimes st JOIN movies m ON m.movie_id = st.movie_id
+       WHERE st.hall_id = ? AND st.show_date = ? AND st.showtime_id <> ?`
+    )
+    .all(hallId, date, exceptId);
+  return others.some((o) => {
+    const other = showStart(String(date), String(o.start_time));
+    return other !== null && start < end(other, o.runtime) && other < newEnd;
+  });
+}
+
 // PUT /api/showtimes/:id  -> edit time / price / screen type (not the hall)
+// Only a move (new date or time) is checked, so the price or format of any show can still be fixed.
+// A show that has started cannot be moved at all.
 router.put('/:id', auth, managerOnly, async (req, res) => {
   const { date, time, basePrice, screenType } = req.body || {};
   const db = getDb();
+  const id = req.params.id;
+  const old = await db.prepare('SELECT movie_id, hall_id, show_date, start_time FROM showtimes WHERE showtime_id = ?').get(id);
+  if (old && (String(date) !== String(old.show_date) || String(time) !== String(old.start_time))) {
+    if (hasStarted(old)) return res.status(400).json(IN_PAST);
+    const start = showStart(String(date), String(time));
+    if (start === null) return res.status(400).json(BAD_TIME);
+    if (start <= Date.now()) return res.status(400).json(IN_PAST);
+    if (await overlaps(db, old.movie_id, old.hall_id, date, start, id)) return res.status(409).json(OVERLAP);
+  }
   await db
     .prepare(
       `UPDATE showtimes SET show_date = ?, start_time = ?, base_price = ?, screen_type = ?
@@ -182,29 +218,6 @@ async function hallOutside(db, hallId, branchId, cinemaId) {
   return !branch || Number(hall.cinema_id) !== Number(branch.cinema_id);
 }
 
-const CLEANING_MIN = 15;
-const OVERLAP_MESSAGE = 'ម៉ោងនេះជាន់គ្នាជាមួយការបញ្ចាំងផ្សេងក្នុងសាលាដដែល';
-
-// Does the hall have a show on this date whose time (runtime + cleaning) crosses the new one?
-// An unreadable runtime counts as long (parseRuntime's fallback).
-// shortcut: same show_date only, and two requests at the very same moment can both pass;
-// covering past-midnight shows or that race needs an end time and a database constraint.
-async function overlaps(db, movieId, hallId, date, start) {
-  const end = (from, runtime) => from + (parseRuntime(runtime).minutes + CLEANING_MIN) * 60_000;
-  const movie = await db.prepare('SELECT runtime FROM movies WHERE movie_id = ?').get(movieId);
-  const newEnd = end(start, movie?.runtime);
-  const others = await db
-    .prepare(
-      `SELECT st.start_time, m.runtime FROM showtimes st JOIN movies m ON m.movie_id = st.movie_id
-       WHERE st.hall_id = ? AND st.show_date = ?`
-    )
-    .all(hallId, date);
-  return others.some((o) => {
-    const other = showStart(String(date), String(o.start_time));
-    return other !== null && start < end(other, o.runtime) && other < newEnd;
-  });
-}
-
 // POST /api/showtimes  (manager creates a showtime + seat map)
 router.post('/', auth, managerOnly, async (req, res) => {
   const { movieId, hallId, date, time, basePrice, screenType, branchId, cinemaId } = req.body || {};
@@ -213,9 +226,9 @@ router.post('/', auth, managerOnly, async (req, res) => {
   if (await hallOutside(getDb(), hallId, branchId, cinemaId))
     return res.status(400).json({ error: WRONG_HALL });
   const start = showStart(String(date), String(time));
-  if (start === null) return res.status(400).json({ error: 'date must be YYYY-MM-DD and time HH:MM' });
-  if (await overlaps(getDb(), movieId, hallId, date, start))
-    return res.status(409).json({ error: OVERLAP_MESSAGE, code: 'SHOWTIME_OVERLAP' });
+  if (start === null) return res.status(400).json(BAD_TIME);
+  if (start <= Date.now()) return res.status(400).json(IN_PAST);
+  if (await overlaps(getDb(), movieId, hallId, date, start)) return res.status(409).json(OVERLAP);
   const id = await createShowtime(movieId, hallId, date, time, Number(basePrice) || 6, screenType || '2D');
   res.json({ showtimeId: id });
 });

@@ -71,8 +71,9 @@ function testDb({ withBranches = true } = {}) {
   };
 }
 
-async function call(t, path, body, options) {
+async function call(t, path, body, options = {}) {
   db = testDb(options);
+  if (options.seed) db.raw.exec(options.seed);
   created = [];
   const app = express();
   app.use(express.json());
@@ -81,9 +82,9 @@ async function call(t, path, body, options) {
   app.use('/bookings', bookings);
   const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
   t.after(() => server.close());
-  const role = path === '/showtimes' ? 'MANAGER' : 'CUSTOMER';
+  const role = path.startsWith('/showtimes') ? 'MANAGER' : 'CUSTOMER';
   const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
-    method: body ? 'POST' : 'GET',
+    method: options.method || (body ? 'POST' : 'GET'),
     headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sign({ user_id: 1, username: 'u', role })}` },
     body: body && JSON.stringify(body),
   });
@@ -148,4 +149,64 @@ test('inactive branch: its showtimes are not listed, so a movie only there drops
   assert.deepStrictEqual(day.body.map((m) => [m.id, m.showCount]), [[1, 2]]);
   assert.deepStrictEqual((await call(t, '/movies/1')).body.showtimes.map((s) => s.showtime_id).sort(), [1, 4]);
   assert.deepStrictEqual((await call(t, '/movies/2')).body.showtimes, []);
+});
+
+/* ---------------- editing, and the past ---------------- */
+
+const IN_PAST = [400, 'SHOWTIME_IN_PAST', 'មិនអាចកំណត់ការបញ្ចាំងក្នុងពេលកន្លងមកបានទេ'];
+const NOW = Date.parse('2030-06-01T12:00:00+07:00');
+// showtime 1 is in hall 11 at 19:00; 5 is a second show there at 23:00; 6 has already started
+const SEED = `INSERT INTO showtimes VALUES (5, 1, 11, '${DAY}', '23:00', 5, '2D'), (6, 1, 11, '2000-01-01', '19:00', 5, '2D');`;
+const edit = (t, id, date, time, basePrice = 9, seed = SEED) =>
+  call(t, `/showtimes/${id}`, { date, time, basePrice, screenType: '2D' }, { method: 'PUT', seed });
+const row = (id) => db.raw.prepare('SELECT show_date, start_time, base_price FROM showtimes WHERE showtime_id = ?').get(id);
+const is = (r, expected) => assert.deepStrictEqual([r.status, r.body.code, r.body.error], expected);
+
+for (const [name, time] of [['to a free time', '10:00'], ['over its own old range', '19:30']]) {
+  test(`edit: accepted ${name}`, async (t) => {
+    const r = await edit(t, 1, DAY, time);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.deepStrictEqual(row(1), { show_date: DAY, start_time: time, base_price: 9 });
+  });
+}
+
+test('edit: moving onto another show is rejected and the row is unchanged', async (t) => {
+  const r = await edit(t, 1, DAY, '22:00');
+  is(r, [409, 'SHOWTIME_OVERLAP', 'ម៉ោងនេះជាន់គ្នាជាមួយការបញ្ចាំងផ្សេងក្នុងសាលាដដែល']);
+  assert.deepStrictEqual(row(1), { show_date: DAY, start_time: '19:00', base_price: 5 });
+});
+
+test('edit: a price fix is not blocked by an overlap already in the data', async (t) => {
+  const r = await edit(t, 1, DAY, '19:00', 9, `INSERT INTO showtimes VALUES (5, 1, 11, '${DAY}', '19:00', 5, '2D');`);
+  assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+});
+
+test('past: create in the past is rejected, and the current minute counts as past', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  for (const [date, time] of [['2030-06-01', '12:00'], ['2030-05-31', '23:00']]) {
+    is(await call(t, '/showtimes', { movieId: 1, hallId: 11, date, time }), IN_PAST);
+    assert.strictEqual(created.length, 0);
+  }
+});
+
+test('past: create in the future is accepted', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: NOW });
+  const r = await call(t, '/showtimes', { movieId: 1, hallId: 11, date: '2030-06-01', time: '12:01' });
+  assert.deepStrictEqual([r.status, created.length], [200, 1], JSON.stringify(r.body));
+});
+
+test('past: editing a future show to a past time is rejected', async (t) => {
+  is(await edit(t, 1, '2000-01-01', '10:00'), IN_PAST);
+  assert.strictEqual(row(1).show_date, DAY);
+});
+
+test('past: a started show cannot be moved, even into the future', async (t) => {
+  is(await edit(t, 6, DAY, '10:00'), IN_PAST);
+  assert.strictEqual(row(6).show_date, '2000-01-01');
+});
+
+test('past: the price of a started show can still be fixed', async (t) => {
+  const r = await edit(t, 6, '2000-01-01', '19:00');
+  assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+  assert.strictEqual(row(6).base_price, 9);
 });
