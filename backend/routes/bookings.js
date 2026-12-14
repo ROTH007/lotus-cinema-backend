@@ -8,6 +8,7 @@ const { canCancel, loadCancelData, CANCEL_BLOCKED, CANCEL_BLOCKED_MESSAGE } = re
 const { priceBooking } = require('../utils/pricing');
 const { hasStarted, SHOWTIME_STARTED, SHOWTIME_STARTED_MESSAGE } = require('../utils/showtimeStart');
 const { recordPayment } = require('../kiosk/verification');
+const { branchesByCinema } = require('../utils/showtimeBranch');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -143,7 +144,17 @@ router.post('/', auth, customerOnly, async (req, res) => {
     // Bakong off: saved as paid at once. Recorded on test (sandbox) servers only.
     if (!bakong.enabled() && result.paymentStatus === 'PAID') await recordPayment(db, result.bookingId, { source: 'SANDBOX' });
 
-    res.json(result);
+    // Display only, from the showtime's own hall. The booking is saved, so a failure here must not fail it.
+    let branch = null;
+    try {
+      const hall = await db
+        .prepare('SELECT h.cinema_id FROM showtimes st JOIN halls h ON h.hall_id = st.hall_id WHERE st.showtime_id = ?')
+        .get(showtimeId);
+      branch = (await branchesByCinema(db)).get(Number(hall?.cinema_id)) || null;
+    } catch (e) {
+      console.error('booking branch lookup:', e.message);
+    }
+    res.json({ ...result, branch });
   } catch (e) {
     // Our own checks throw { code: <HTTP status>, msg }. Database errors
     // carry string codes (e.g. SQLITE_CONSTRAINT_UNIQUE) and must never be
@@ -185,7 +196,7 @@ router.get('/:id', auth, async (req, res) => {
   const b = await db
     .prepare(
       `SELECT b.*, m.title, m.title_km, m.poster_url, m.rating, m.runtime,
-              st.show_date, st.start_time, h.hall_name, h.hall_type,
+              st.show_date, st.start_time, h.hall_name, h.hall_type, h.cinema_id,
               c.name AS cinema, ci.city_name AS city,
               p.method, p.txn_ref, p.khqr_string, p.payment_status
        FROM bookings b
@@ -221,7 +232,8 @@ router.get('/:id', auth, async (req, res) => {
     )
     .all(req.params.id);
 
-  res.json({ ...b, seats, food });
+  const branch = (await branchesByCinema(db)).get(Number(b.cinema_id)) || null;
+  res.json({ ...b, branch, seats, food });
 });
 
 // POST /api/bookings/:id/cancel

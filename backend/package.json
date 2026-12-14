@@ -8,7 +8,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "check": "node check-oracle.js",
-    "test": "node --test kiosk/kiosk.test.js utils/showtimeStart.test.js ../kiosk-agent/agent.test.js"
+    "test": "node --test kiosk/kiosk.test.js utils/showtimeStart.test.js utils/showtimeBranch.test.js ../kiosk-agent/agent.test.js"
   },
   "dependencies": {
     "bakong-khqr": "1.0.20",

@@ -4,6 +4,7 @@ const { auth, managerOnly } = require('../config/auth');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const { hasStarted } = require('../utils/showtimeStart');
+const { branchesByCinema } = require('../utils/showtimeBranch');
 const router = asyncRouter(express.Router());
 
 // attach genres array to a movie row
@@ -82,7 +83,7 @@ router.get('/:id', async (req, res) => {
   const showtimes = await db
     .prepare(
       `SELECT st.showtime_id, st.show_date, st.start_time, st.base_price, st.screen_type,
-              h.hall_name, h.hall_type, h.floor, c.name AS cinema, ci.city_name AS city,
+              h.hall_name, h.hall_type, h.floor, h.cinema_id, c.name AS cinema, ci.city_name AS city,
               (SELECT COUNT(*) FROM show_seats ss WHERE ss.showtime_id = st.showtime_id AND ss.status='AVAILABLE') AS seats_left
        FROM showtimes st
        JOIN halls h ON h.hall_id = st.hall_id
@@ -106,9 +107,15 @@ router.get('/:id', async (req, res) => {
     .prepare('SELECT AVG(stars) AS a, COUNT(*) AS n FROM reviews WHERE movie_id = ?')
     .get(req.params.id);
 
+  const branches = await branchesByCinema(db);
+
   res.json({
     ...(await withGenres(db, movie)),
-    showtimes: showtimes.map((s) => ({ ...s, started: hasStarted(s) })),
+    showtimes: showtimes.map((s) => ({
+      ...s,
+      started: hasStarted(s),
+      branch: branches.get(Number(s.cinema_id)) || null,
+    })),
     reviews,
     avgStars: avg.a ? Math.round(avg.a * 10) / 10 : null,
     reviewCount: avg.n,

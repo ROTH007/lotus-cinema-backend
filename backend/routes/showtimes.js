@@ -2,6 +2,7 @@ const express = require('express');
 const { getDb, createShowtime } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 const { hasStarted } = require('../utils/showtimeStart');
+const { branchesByCinema } = require('../utils/showtimeBranch');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -11,7 +12,7 @@ router.get('/:id/seats', async (req, res) => {
   const db = getDb();
   const showtime = await db
     .prepare(
-      `SELECT st.*, m.title, m.title_km, h.hall_name, h.hall_type, h.floor, h.capacity,
+      `SELECT st.*, m.title, m.title_km, h.hall_name, h.hall_type, h.floor, h.capacity, h.cinema_id,
               c.name AS cinema, ci.city_name AS city
        FROM showtimes st
        JOIN movies m ON m.movie_id = st.movie_id
@@ -33,7 +34,8 @@ router.get('/:id/seats', async (req, res) => {
     )
     .all(req.params.id);
 
-  res.json({ showtime: { ...showtime, started: hasStarted(showtime) }, seats });
+  const branch = (await branchesByCinema(db)).get(Number(showtime.cinema_id)) || null;
+  res.json({ showtime: { ...showtime, started: hasStarted(showtime), branch }, seats });
 });
 
 // GET /api/showtimes/meta/halls  (for manager showtime form)
