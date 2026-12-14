@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb, createShowtime } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
+const { hasStarted } = require('../utils/showtimeStart');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -32,7 +33,7 @@ router.get('/:id/seats', async (req, res) => {
     )
     .all(req.params.id);
 
-  res.json({ showtime, seats });
+  res.json({ showtime: { ...showtime, started: hasStarted(showtime) }, seats });
 });
 
 // GET /api/showtimes/meta/halls  (for manager showtime form)

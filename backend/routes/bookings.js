@@ -6,6 +6,7 @@ const { buildKHQR, DEFAULT_TTL_MS } = require('../khqr');
 const bakong = require('../bakong');
 const { canCancel, loadCancelData, CANCEL_BLOCKED, CANCEL_BLOCKED_MESSAGE } = require('../kiosk/cancelGuard');
 const { priceBooking } = require('../utils/pricing');
+const { hasStarted, SHOWTIME_STARTED, SHOWTIME_STARTED_MESSAGE } = require('../utils/showtimeStart');
 const { recordPayment } = require('../kiosk/verification');
 
 const { asyncRouter } = require('../utils/asyncHandler');
@@ -49,6 +50,10 @@ router.post('/', auth, customerOnly, async (req, res) => {
 
   try {
     const result = await db.transaction(async () => {
+      // No new booking or seat hold once the show has started. Payments already held are not re-checked.
+      const show = showtimeId && (await db.prepare('SELECT show_date, start_time FROM showtimes WHERE showtime_id = ?').get(showtimeId));
+      if (show && hasStarted(show)) throw { code: 409, reason: SHOWTIME_STARTED, msg: SHOWTIME_STARTED_MESSAGE };
+
       // seats, snacks and coupon: the shared calculation (utils/pricing.js)
       const { seatTotal, foodLines, foodTotal, subtotal, couponId, discount, total } = await priceBooking(
         db,
@@ -144,7 +149,7 @@ router.post('/', auth, customerOnly, async (req, res) => {
     // carry string codes (e.g. SQLITE_CONSTRAINT_UNIQUE) and must never be
     // used as an HTTP status.
     if (e && Number.isInteger(e.code) && e.code >= 400 && e.code < 500)
-      return res.status(e.code).json({ error: e.msg });
+      return res.status(e.code).json({ error: e.msg, ...(e.reason && { code: e.reason }) });
     // a seat taken by someone else at the same moment (unique constraint)
     const code = e && String(e.code || '');
     if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === '23505' || /ORA-00001/.test(String(e && e.message)))

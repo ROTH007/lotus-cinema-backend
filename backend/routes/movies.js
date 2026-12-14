@@ -3,6 +3,7 @@ const { getDb } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 
 const { asyncRouter } = require('../utils/asyncHandler');
+const { hasStarted } = require('../utils/showtimeStart');
 const router = asyncRouter(express.Router());
 
 // attach genres array to a movie row
@@ -107,7 +108,7 @@ router.get('/:id', async (req, res) => {
 
   res.json({
     ...(await withGenres(db, movie)),
-    showtimes,
+    showtimes: showtimes.map((s) => ({ ...s, started: hasStarted(s) })),
     reviews,
     avgStars: avg.a ? Math.round(avg.a * 10) / 10 : null,
     reviewCount: avg.n,
