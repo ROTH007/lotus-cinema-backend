@@ -19,6 +19,7 @@ const PEPPER = process.env.KIOSK_TOKEN_PEPPER;
 const allowMockPrinter = () => process.env.KIOSK_ALLOW_MOCK_PRINTER === 'true';
 
 const router = asyncRouter(express.Router());
+router.use(require('./staffGate')());
 const nowIso = () => new Date().toISOString();
 const fail = (res, status, code, error) => res.status(status).json({ error, code });
 const STAFF_MESSAGE = 'Please see our staff.';

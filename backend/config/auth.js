@@ -20,7 +20,10 @@ function auth(req, res, next) {
   const token = header.startsWith('Bearer ') ? header.slice(7) : null;
   if (!token) return res.status(401).json({ error: 'Not logged in' });
   try {
-    req.user = jwt.verify(token, SECRET);
+    const user = jwt.verify(token, SECRET);
+    // A token made for one purpose (kiosk staff) is not a user login.
+    if (user.purpose) return res.status(401).json({ error: 'Not logged in' });
+    req.user = user;
     next();
   } catch {
     res.status(401).json({ error: 'Session expired, please log in again' });
@@ -33,4 +36,19 @@ function managerOnly(req, res, next) {
   next();
 }
 
-module.exports = { sign, auth, managerOnly };
+const KIOSK_STAFF = 'kiosk-staff';
+const KIOSK_STAFF_SECONDS = 8 * 60 * 60;
+
+const signKioskStaff = () => jwt.sign({ purpose: KIOSK_STAFF }, SECRET, { expiresIn: KIOSK_STAFF_SECONDS });
+
+function requireKioskStaff(req, res, next) {
+  const header = req.headers.authorization || '';
+  try {
+    if (jwt.verify(header.startsWith('Bearer ') ? header.slice(7) : '', SECRET).purpose === KIOSK_STAFF) return next();
+  } catch {
+    // missing, forged or expired
+  }
+  res.status(401).json({ error: 'Kiosk staff login required' });
+}
+
+module.exports = { sign, auth, managerOnly, signKioskStaff, requireKioskStaff, KIOSK_STAFF_SECONDS };

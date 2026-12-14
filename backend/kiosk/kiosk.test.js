@@ -231,3 +231,74 @@ test('payment: a failed insert does not break the payment', async (t) => {
   assert.strictEqual(await settle(db, row), 'PAID');
   assert.strictEqual(paymentStatus(db), 'PAID');
 });
+
+/* ---------------- staff gate ---------------- */
+
+const express = require('express');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+process.env.JWT_SECRET ||= 'test-only-secret';
+const { auth, sign: signUser, requireKioskStaff } = require('../config/auth');
+const staffGate = require('./staffGate');
+
+async function gateApp(t, hash) {
+  const saved = process.env.KIOSK_STAFF_PASSWORD_HASH;
+  if (hash === undefined) delete process.env.KIOSK_STAFF_PASSWORD_HASH;
+  else process.env.KIOSK_STAFF_PASSWORD_HASH = hash;
+  const app = express();
+  app.use(express.json(), staffGate());
+  app.get('/staff', requireKioskStaff, (req, res) => res.json({ ok: true }));
+  app.get('/user', auth, (req, res) => res.json({ ok: true }));
+  const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  t.after(() => {
+    server.close();
+    if (saved === undefined) delete process.env.KIOSK_STAFF_PASSWORD_HASH;
+    else process.env.KIOSK_STAFF_PASSWORD_HASH = saved;
+  });
+  const url = `http://127.0.0.1:${server.address().port}`;
+  return {
+    unlock: async (password) => {
+      const r = await fetch(`${url}/api/kiosk/staff-unlock`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password }) });
+      return { status: r.status, body: await r.json() };
+    },
+    get: async (path, token) => (await fetch(url + path, { headers: { Authorization: `Bearer ${token}` } })).status,
+  };
+}
+
+const HASH = bcrypt.hashSync('right-one', 4);
+
+test('staff gate: no configured hash gives 503, never access', async (t) => {
+  const app = await gateApp(t, undefined);
+  for (let i = 0; i < 7; i += 1) {
+    const r = await app.unlock('right-one');
+    assert.deepStrictEqual([r.status, r.body.error, r.body.token], [503, 'KIOSK_GATE_NOT_CONFIGURED', undefined]);
+  }
+});
+
+test('staff gate: a wrong password gives 401', async (t) => {
+  const app = await gateApp(t, HASH);
+  for (const bad of ['wrong', '', undefined]) {
+    const r = await app.unlock(bad);
+    assert.deepStrictEqual([r.status, r.body.error], [401, 'INVALID_PASSWORD']);
+  }
+});
+
+test('staff gate: the right password gives an 8 hour token that is not a user login', async (t) => {
+  const app = await gateApp(t, HASH);
+  const r = await app.unlock('right-one');
+  assert.deepStrictEqual([r.status, r.body.expiresIn], [200, 8 * 3600]);
+  assert.strictEqual(jwt.decode(r.body.token).purpose, 'kiosk-staff');
+  assert.strictEqual(await app.get('/staff', r.body.token), 200);
+  assert.strictEqual(await app.get('/user', r.body.token), 401);
+  const user = signUser({ user_id: 1, username: 'u', role: 'CUSTOMER' });
+  assert.strictEqual(await app.get('/user', user), 200);
+  assert.strictEqual(await app.get('/staff', user), 401);
+});
+
+test('staff gate: the 6th attempt after 5 failures gives 429, successes do not count', async (t) => {
+  const app = await gateApp(t, HASH);
+  for (let i = 0; i < 6; i += 1) assert.strictEqual((await app.unlock('right-one')).status, 200);
+  for (let i = 0; i < 5; i += 1) assert.strictEqual((await app.unlock('wrong')).status, 401);
+  assert.strictEqual((await app.unlock('wrong')).status, 429);
+  assert.strictEqual((await app.unlock('right-one')).status, 429);
+});
