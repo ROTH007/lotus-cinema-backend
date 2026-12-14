@@ -210,3 +210,31 @@ test('past: the price of a started show can still be fixed', async (t) => {
   assert.strictEqual(r.status, 200, JSON.stringify(r.body));
   assert.strictEqual(row(6).base_price, 9);
 });
+
+/* ---------------- showtimes that people have booked ---------------- */
+
+const booking = (status) => `INSERT INTO bookings (booking_id, showtime_id, status) VALUES (1, 1, '${status}');`;
+
+for (const [name, date, time] of [['date', '2999-01-02', '19:00'], ['time', DAY, '10:00']]) {
+  for (const status of ['CONFIRMED', 'PENDING']) {
+    test(`booked (${status}): a ${name} change is rejected and the row is unchanged`, async (t) => {
+      const r = await edit(t, 1, date, time, 9, booking(status));
+      is(r, [409, 'SHOWTIME_HAS_BOOKINGS', 'មិនអាចប្ដូរម៉ោងការបញ្ចាំងដែលមានអ្នកកក់រួចហើយបានទេ']);
+      assert.deepStrictEqual(row(1), { show_date: DAY, start_time: '19:00', base_price: 5 });
+    });
+  }
+}
+
+test('booked: a price change is allowed', async (t) => {
+  const r = await edit(t, 1, DAY, '19:00', 9, booking('CONFIRMED'));
+  assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+  assert.strictEqual(row(1).base_price, 9);
+});
+
+for (const [name, seed] of [['no booking', ''], ['a cancelled booking', booking('CANCELLED')], ['an expired booking', booking('EXPIRED')]]) {
+  test(`booked: with ${name} the date can still be changed`, async (t) => {
+    const r = await edit(t, 1, '2999-01-02', '19:00', 9, seed);
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    assert.strictEqual(row(1).show_date, '2999-01-02');
+  });
+}

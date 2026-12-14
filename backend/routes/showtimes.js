@@ -183,13 +183,19 @@ async function overlaps(db, movieId, hallId, date, start, exceptId = 0) {
 
 // PUT /api/showtimes/:id  -> edit time / price / screen type (not the hall)
 // Only a move (new date or time) is checked, so the price or format of any show can still be fixed.
-// A show that has started cannot be moved at all.
+// A show that has started, or that anyone holds a booking for, cannot be moved at all.
 router.put('/:id', auth, managerOnly, async (req, res) => {
   const { date, time, basePrice, screenType } = req.body || {};
   const db = getDb();
   const id = req.params.id;
   const old = await db.prepare('SELECT movie_id, hall_id, show_date, start_time FROM showtimes WHERE showtime_id = ?').get(id);
   if (old && (String(date) !== String(old.show_date) || String(time) !== String(old.start_time))) {
+    // Any status but these two counts as a booking: an unpaid hold (PENDING) still has a customer.
+    const booked = await db
+      .prepare("SELECT COUNT(*) AS n FROM bookings WHERE showtime_id = ? AND COALESCE(status, '') NOT IN ('CANCELLED', 'EXPIRED')")
+      .get(id);
+    if (Number(booked.n) > 0)
+      return res.status(409).json({ error: 'មិនអាចប្ដូរម៉ោងការបញ្ចាំងដែលមានអ្នកកក់រួចហើយបានទេ', code: 'SHOWTIME_HAS_BOOKINGS' });
     if (hasStarted(old)) return res.status(400).json(IN_PAST);
     const start = showStart(String(date), String(time));
     if (start === null) return res.status(400).json(BAD_TIME);
