@@ -182,14 +182,12 @@ test('forged requests are limited by IP and logged, and never lock out the real 
   assert.strictEqual(row("SELECT ip FROM audit_log WHERE action = 'DEVICE_AUTH_FAILED' LIMIT 1").ip, '127.0.0.1');
   assert.strictEqual(device(1).locked_until, null);
   assert.strictEqual((await verify(s, TICKET)).status, 200); // same IP, correct signature
-  db.raw.exec("UPDATE kiosk_devices SET locked_until = '2030-06-01T06:00:00.000Z' WHERE device_id = 1");
-  assert.strictEqual((await verify(s, TICKET)).status, 200); // a lock does not stop a signed request
 });
 
 test('manager routes: refused without a login, for a customer, and for a token that only claims MANAGER', async (t) => {
   const s = await setup(t);
   db.raw.exec("INSERT INTO users VALUES (3, 'demoted', 'CUSTOMER')");
-  const routes = [['GET', ''], ['POST', ''], ['POST', '/1/setup-code'], ['POST', '/1/cinema'], ['POST', '/1/unlock'], ['POST', '/1/revoke']];
+  const routes = [['GET', ''], ['POST', ''], ['POST', '/1/setup-code'], ['POST', '/1/cinema'], ['POST', '/1/lock'], ['POST', '/1/unlock'], ['POST', '/1/revoke']];
   for (const [method, path] of routes) {
     const url = `/api/manager/kiosks${path}`;
     const body = method === 'POST' ? { label: 'x', cinemaId: 2 } : undefined;
@@ -249,7 +247,43 @@ test('re-enrol: refused while the device is locked, until a manager unlocks it',
   assert.strictEqual((await enroll(s, issued.body.setupCode)).status, 200);
 });
 
-test('enroll: a device with no cinema is refused', async (t) => {
+const UNTIL = '2030-06-01T18:00:00+07:00'; // later than NOW
+const lock = (s, id, body = {}) => s.manager('POST', `/api/manager/kiosks/${id}/lock`, { reason: 'case opened', lockedUntil: UNTIL, ...body });
+
+test('lock: a manager locks a kiosk, enroll and verify refuse it, unlock clears it, both are logged', async (t) => {
+  const s = await setup(t);
+  const issued = await s.manager('POST', '/api/manager/kiosks/1/setup-code', {});
+  const r = await lock(s, 1);
+  assert.deepStrictEqual([r.status, r.body], [200, { deviceId: 1, locked: true, lockedUntil: '2030-06-01T11:00:00.000Z' }]);
+  const entry = row("SELECT actor_type, actor_id, entity_id, detail_json, created_at FROM audit_log WHERE action = 'LOCK_DEVICE'");
+  assert.deepStrictEqual([entry.actor_type, entry.actor_id, entry.entity_id, entry.created_at], ['USER', 1, 1, new Date(NOW).toISOString()]);
+  assert.strictEqual(JSON.parse(entry.detail_json).reason, 'case opened');
+  for (const refused of [await verify(s, TICKET), await start(s, TICKET), await enroll(s, issued.body.setupCode)])
+    assert.deepStrictEqual([refused.status, refused.body.code], [423, 'DEVICE_LOCKED']);
+  assert.strictEqual(printStatus(1), 'ISSUED');
+
+  const again = await lock(s, 1, { lockedUntil: '2031-01-01T00:00:00Z' });
+  assert.deepStrictEqual([again.status, again.body.code, again.body.lockedUntil], [409, 'ALREADY_LOCKED', '2030-06-01T11:00:00.000Z']);
+  assert.strictEqual(events('LOCK_DEVICE'), 1);
+
+  assert.strictEqual((await s.manager('POST', '/api/manager/kiosks/1/unlock', {})).status, 200);
+  assert.deepStrictEqual([device(1).locked_until, device(1).lock_count, events('UNLOCK_DEVICE')], [null, 0, 1]);
+  assert.strictEqual((await verify(s, TICKET)).status, 200);
+  assert.strictEqual((await enroll(s, issued.body.setupCode)).status, 200);
+});
+
+test('lock: refused for a revoked or unknown kiosk, a bad reason or a bad time', async (t) => {
+  const s = await setup(t);
+  assert.deepStrictEqual([(await lock(s, 3)).body.code, device(3).locked_until], ['DEVICE_REVOKED', null]);
+  assert.strictEqual((await lock(s, 99)).status, 404);
+  for (const reason of [undefined, '   ', 'x'.repeat(201)]) assert.strictEqual((await lock(s, 1, { reason })).body.code, 'BAD_REQUEST');
+  for (const lockedUntil of [undefined, 'tomorrow', '2030-06-02T00:00:00', '2030-06-01T11:00:00+07:00'])
+    assert.strictEqual((await lock(s, 1, { lockedUntil })).body.code, 'BAD_LOCK_TIME', String(lockedUntil));
+  assert.deepStrictEqual([device(1).locked_until, events('LOCK_DEVICE')], [null, 0]);
+  assert.strictEqual((await lock(s, 1, { reason: 'x'.repeat(200) })).status, 200);
+});
+
+test('enroll: a device with no cinema is refused',async (t) => {
   const s = await setup(t);
   db.raw.prepare(`INSERT INTO kiosk_devices (label, setup_code_hash, setup_code_expires_at, created_by, created_at)
     VALUES ('old', ?, '2030-06-01T06:00:00.000Z', 1, 'x')`).run(K.hmac('test-pepper', 'code-without-cinema'));

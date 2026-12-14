@@ -12,6 +12,8 @@ No dependencies. Node 18+.
 3. As a manager: `POST /api/manager/kiosks {"label":"Front desk","cinemaId":1}` returns a one-time setup code (15 minutes).
    The kiosk then prints tickets for that cinema only. To set the same kiosk up again, use
    `POST /api/manager/kiosks/:id/setup-code`. Staff must unlock the kiosk screen before it can scan or print.
+   To block a kiosk that looks tampered with: `POST /api/manager/kiosks/:id/lock {"reason":"...","lockedUntil":"2030-01-01T00:00:00+07:00"}`;
+   `.../:id/unlock` lifts it early.
 4. On the kiosk PC: `node agent.js enroll <setupCode> --backend https://<test-backend>` then `node agent.js`.
 5. Frontend: `npm run dev -- --port 5175`, open `http://localhost:5175/kiosk`.
 

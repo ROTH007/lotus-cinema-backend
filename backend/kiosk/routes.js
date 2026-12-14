@@ -225,6 +225,8 @@ async function deviceAuth(req, res, next) {
   // Signature first, whatever the status, so only the real device learns that it is revoked or unassigned.
   let ok = !!device && K.verifyDeviceRequest({ ...device, status: 'ACTIVE' }, signed, req.get('X-Kiosk-Signature'));
   if (ok && device.status === 'REVOKED') return fail(res, 403, 'DEVICE_REVOKED', 'Device not allowed');
+  // Only a manager sets a lock; forged requests never do.
+  if (ok && locked(device)) return fail(res, 423, 'DEVICE_LOCKED', 'Device not allowed');
   if (ok) ok = device.status === 'ACTIVE' || device.status === 'NEEDS_BRANCH';
   if (ok) {
     // atomic: a replayed counter changes no row
@@ -326,6 +328,7 @@ function saveEvent(db, e) {
       e.evidence ? JSON.stringify(e.evidence) : null, nowIso());
 }
 
+// Paid tickets print at inactive branches; entry gate is separate and not built yet.
 router.post('/api/kiosk/print-start', deviceAuth, requireKioskStaff, async (req, res) => {
   const key = req.get('Idempotency-Key');
   if (!key) return fail(res, 400, 'BAD_REQUEST', 'Missing idempotency key');
@@ -478,7 +481,34 @@ router.post('/api/manager/kiosks/:id/cinema', ...manager, async (req, res) => {
   res.json({ ok: true });
 });
 
-router.post('/api/manager/kiosks/:id/unlock', ...manager, async (req, res) => {
+// For a kiosk that looks tampered with: it is refused until lockedUntil passes or a manager unlocks it.
+router.post('/api/manager/kiosks/:id/lock', ...manager, async (req, res) => {
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason || reason.length > 200) return fail(res, 400, 'BAD_REQUEST', 'A reason of up to 200 characters is required');
+  // Stored times are compared as text, so keep one format. A time zone is required.
+  const given = String(req.body?.lockedUntil || '');
+  const ms = /^\d{4}-\d\d-\d\dT[\d:.]+(Z|[+-]\d\d:\d\d)$/.test(given) ? Date.parse(given) : NaN;
+  const lockedUntil = Number.isNaN(ms) ? '' : new Date(ms).toISOString();
+  if (!(lockedUntil > nowIso())) return fail(res, 400, 'BAD_LOCK_TIME', 'lockedUntil must be a future time with a time zone');
+  const db = getDb();
+  const device = await findDevice(db, req.params.id);
+  if (!device) return fail(res, 404, 'NOT_FOUND', 'Device not found');
+  if (device.status === 'REVOKED') return fail(res, 409, 'DEVICE_REVOKED', 'This kiosk was revoked');
+  const r = await db
+    .prepare(
+      `UPDATE kiosk_devices SET locked_until = ?, lock_count = lock_count + 1
+       WHERE device_id = ? AND status <> 'REVOKED' AND (locked_until IS NULL OR locked_until <= ?)`
+    )
+    .run(lockedUntil, device.device_id, nowIso());
+  if (r.changes !== 1) {
+    const current = await findDevice(db, device.device_id);
+    return res.status(409).json({ error: 'This kiosk is already locked', code: 'ALREADY_LOCKED', deviceId: device.device_id, locked: locked(current), lockedUntil: current.locked_until });
+  }
+  await audit(db, 'USER', req.user.id, 'LOCK_DEVICE', 'kiosk_device', device.device_id, { reason, lockedUntil }, 'WARN', req.ip);
+  res.json({ deviceId: device.device_id, locked: true, lockedUntil });
+});
+
+router.post('/api/manager/kiosks/:id/unlock',...manager, async (req, res) => {
   const db = getDb();
   const r = await db
     .prepare('UPDATE kiosk_devices SET locked_until = NULL, failed_count = 0, lock_count = 0 WHERE device_id = ?')
