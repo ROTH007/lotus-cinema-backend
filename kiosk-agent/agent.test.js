@@ -21,7 +21,7 @@ function fakeBackend() {
     const h = init.headers;
     const signed = { deviceId: Number(h['X-Kiosk-Device']), counter: Number(h['X-Kiosk-Counter']), ts: h['X-Kiosk-Ts'], method: 'POST', path, body };
     const ok = K.verifyDeviceRequest(device, signed, h['X-Kiosk-Signature']);
-    calls.push({ path, body, ok });
+    calls.push({ path, body, ok, staff: h.Authorization });
     if (ok) device.last_counter = signed.counter;
     const data = {
       '/api/kiosk/verify': { result: 'VALID', ticket: { reference: 'LC1' } },
@@ -37,10 +37,10 @@ async function withAgent(fn) {
   const backend = fakeBackend();
   const server = createAgent({ config: { backendUrl: 'http://backend.invalid', deviceId: 7, counter: 0 }, privateKey, fetchImpl: backend.fetchImpl });
   await new Promise((r) => server.listen(4002, '127.0.0.1', r));
-  const post = async (route, body, origin = ORIGIN) => {
+  const post = async (route, body, origin = ORIGIN, staff) => {
     const res = await fetch(`http://127.0.0.1:4002${route}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', Origin: origin, Connection: 'close' },
+      headers: { 'Content-Type': 'application/json', Origin: origin, Connection: 'close', ...(staff ? { Authorization: staff } : {}) },
       body: JSON.stringify(body),
     });
     return { status: res.status, data: await res.json() };
@@ -93,3 +93,34 @@ test('a foreign Host header is refused', () =>
     });
     assert.strictEqual(status, 403);
   }));
+
+test('the staff unlock is passed to the backend with each call, and the preflight allows it', () =>
+  withAgent(async (post, backend) => {
+    const scan = await post('/agent/v1/scan', { token: 't' }, ORIGIN, 'Bearer unlock-1');
+    await post('/agent/v1/print', { verifyId: scan.data.verifyId }, ORIGIN, 'Bearer unlock-2');
+    await post('/agent/v1/scan', { token: 't' });
+    assert.deepStrictEqual(backend.calls.map((c) => c.staff), ['Bearer unlock-1', 'Bearer unlock-2', undefined]);
+    const pre = await fetch('http://127.0.0.1:4002/agent/v1/scan', { method: 'OPTIONS', headers: { Origin: ORIGIN, Connection: 'close' } });
+    assert.match(pre.headers.get('access-control-allow-headers'), /Authorization/);
+  }));
+
+test('enroll: the counter continues from the server\'s value', async (t) => {
+  const fs = require('fs');
+  const os = require('os');
+  const path = require('path');
+  const { execFile } = require('child_process');
+  // a throwaway home folder: the real ~/.lotus-kiosk is never read or written
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kiosk-agent-test-'));
+  const server = http.createServer((req, res) => res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"deviceId":7,"counter":41}'));
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => {
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const args = [path.join(__dirname, 'agent.js'), 'enroll', 'test-code', '--backend', `http://127.0.0.1:${server.address().port}`];
+  await new Promise((resolve, reject) =>
+    execFile(process.execPath, args, { env: { ...process.env, HOME: home, USERPROFILE: home } }, (e) => (e ? reject(e) : resolve())));
+  const config = JSON.parse(fs.readFileSync(path.join(home, '.lotus-kiosk', 'agent.json'), 'utf8'));
+  assert.deepStrictEqual([config.deviceId, config.counter], [7, 41]);
+});

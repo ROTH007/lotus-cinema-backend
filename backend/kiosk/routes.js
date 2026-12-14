@@ -3,11 +3,12 @@ const express = require('express');
 const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const { getDb } = require('../db');
-const { auth } = require('../config/auth');
+const { auth, requireKioskStaff } = require('../config/auth');
 const { customerOnly } = require('../utils/bookingRole');
 const { rateLimit } = require('../utils/rateLimit');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { matches } = require('../utils/bookingHolds');
+const { branchesByCinema } = require('../utils/showtimeBranch');
 const bakong = require('../bakong');
 const K = require('./crypto');
 const { sandbox, insertVerification: addVerification } = require('./verification');
@@ -24,10 +25,26 @@ const nowIso = () => new Date().toISOString();
 const fail = (res, status, code, error) => res.status(status).json({ error, code });
 const STAFF_MESSAGE = 'Please see our staff.';
 
-async function audit(db, actorType, actorId, action, entity, entityId, detail, severity = 'INFO') {
+async function audit(db, actorType, actorId, action, entity, entityId, detail, severity = 'INFO', ip = null) {
   await db
-    .prepare('INSERT INTO audit_log (actor_type,actor_id,action,entity,entity_id,severity,detail_json,created_at) VALUES (?,?,?,?,?,?,?,?)')
-    .run(actorType, actorId, action, entity, entityId, severity, JSON.stringify(detail || {}), nowIso());
+    .prepare('INSERT INTO audit_log (actor_type,actor_id,action,entity,entity_id,severity,detail_json,ip,created_at) VALUES (?,?,?,?,?,?,?,?,?)')
+    .run(actorType, actorId, action, entity, entityId, severity, JSON.stringify(detail || {}), ip, nowIso());
+}
+
+const locked = (device) => !!device?.locked_until && device.locked_until > nowIso();
+
+// Bad signatures are counted per IP address, never per device: forged requests naming a kiosk must not
+// stop that kiosk. Only failed requests are counted, so a correctly signed one is never refused here.
+// shortcut: in memory, per server process.
+const FORGED_MAX = 10;
+const FORGED_WINDOW_MS = 15 * 60_000;
+const forged = new Map(); // ip -> { count, start }
+function countForged(ip) {
+  const now = Date.now();
+  if (forged.size > 1000) for (const [k, h] of forged) if (now - h.start >= FORGED_WINDOW_MS) forged.delete(k);
+  let h = forged.get(ip);
+  if (!h || now - h.start >= FORGED_WINDOW_MS) forged.set(ip, (h = { count: 0, start: now }));
+  return ++h.count;
 }
 
 // Role from the users table (not the token), so a demotion takes effect at once.
@@ -45,7 +62,7 @@ function loadBooking(db, bookingId) {
     .prepare(
       `SELECT b.booking_id, b.booking_ref, b.user_id, b.status, b.total_price,
               m.title, m.title_km, m.poster_url, m.runtime,
-              st.show_date, st.start_time, h.hall_name, c.name AS cinema,
+              st.show_date, st.start_time, h.hall_name, h.cinema_id, c.name AS cinema,
               p.payment_id, p.method, p.amount, p.khqr_string, p.payment_status
        FROM bookings b
        JOIN showtimes st ON st.showtime_id = b.showtime_id
@@ -172,25 +189,31 @@ router.post('/api/kiosk/enroll', rateLimit({ max: 10 }), async (req, res) => {
   if (!setupCode || !K.isEd25519(publicKey)) return fail(res, 400, 'BAD_REQUEST', 'Invalid enrollment request');
   const db = getDb();
   const hash = K.hmac(PEPPER, String(setupCode));
-  const device = await db.prepare('SELECT device_id FROM kiosk_devices WHERE setup_code_hash = ?').get(hash);
-  if (!device) return fail(res, 404, 'BAD_CODE', 'Enrollment failed');
+  const device = await db.prepare('SELECT * FROM kiosk_devices WHERE setup_code_hash = ?').get(hash);
+  const refuse = async (status, code) => {
+    await audit(db, 'SYSTEM', null, 'ENROLL_FAILED', 'kiosk_device', device?.device_id ?? null, { code }, 'WARN', req.ip);
+    return fail(res, status, code, 'Enrollment failed');
+  };
+  if (!device) return refuse(404, 'BAD_CODE');
+  if (!device.cinema_id) return refuse(409, 'DEVICE_NEEDS_BRANCH');
+  if (locked(device)) return refuse(423, 'DEVICE_LOCKED');
+  // The counter, failure count and lock are left as they are: enrolling again clears nothing.
   const r = await db
     .prepare(
       `UPDATE kiosk_devices SET public_key = ?, status = 'ACTIVE', setup_code_used_at = ?, setup_code_hash = NULL, agent_version = ?
-       WHERE device_id = ? AND status = 'PENDING' AND setup_code_expires_at > ?`
+       WHERE device_id = ? AND setup_code_hash = ? AND status <> 'REVOKED' AND cinema_id IS NOT NULL AND setup_code_expires_at > ?
+         AND (locked_until IS NULL OR locked_until <= ?)`
     )
-    .run(publicKey, nowIso(), String(agentVersion || ''), device.device_id, nowIso());
-  if (r.changes !== 1) return fail(res, 410, 'CODE_EXPIRED', 'Enrollment failed');
-  await audit(db, 'DEVICE', device.device_id, 'ENROLL', 'kiosk_device', device.device_id);
-  res.json({ deviceId: device.device_id });
+    .run(publicKey, nowIso(), String(agentVersion || ''), device.device_id, hash, nowIso(), nowIso());
+  if (r.changes !== 1) return refuse(410, 'CODE_EXPIRED');
+  await audit(db, 'DEVICE', device.device_id, device.public_key ? 'RE_ENROLL' : 'ENROLL', 'kiosk_device', device.device_id, {}, 'INFO', req.ip);
+  res.json({ deviceId: device.device_id, counter: Number(device.last_counter) });
 });
 
 async function deviceAuth(req, res, next) {
   const db = getDb();
   const deviceId = Number(req.get('X-Kiosk-Device'));
   const device = Number.isInteger(deviceId) ? await db.prepare('SELECT * FROM kiosk_devices WHERE device_id = ?').get(deviceId) : null;
-  if (device?.status === 'REVOKED') return fail(res, 403, 'DEVICE_REVOKED', 'Device not allowed');
-  if (device?.locked_until && device.locked_until > nowIso()) return fail(res, 423, 'DEVICE_LOCKED', 'Device locked');
   const signed = {
     deviceId,
     counter: Number(req.get('X-Kiosk-Counter')),
@@ -199,7 +222,10 @@ async function deviceAuth(req, res, next) {
     path: req.originalUrl.split('?')[0],
     body: req.body,
   };
-  let ok = K.verifyDeviceRequest(device, signed, req.get('X-Kiosk-Signature'));
+  // Signature first, whatever the status, so only the real device learns that it is revoked or unassigned.
+  let ok = !!device && K.verifyDeviceRequest({ ...device, status: 'ACTIVE' }, signed, req.get('X-Kiosk-Signature'));
+  if (ok && device.status === 'REVOKED') return fail(res, 403, 'DEVICE_REVOKED', 'Device not allowed');
+  if (ok) ok = device.status === 'ACTIVE' || device.status === 'NEEDS_BRANCH';
   if (ok) {
     // atomic: a replayed counter changes no row
     const r = await db
@@ -208,12 +234,14 @@ async function deviceAuth(req, res, next) {
     ok = r.changes === 1;
   }
   if (!ok) {
-    if (device) {
-      const failed = Number(device.failed_count) + 1;
-      await db
-        .prepare('UPDATE kiosk_devices SET failed_count = ?, locked_until = ? WHERE device_id = ?')
-        .run(failed % 5, failed >= 5 ? new Date(Date.now() + 15 * 60_000).toISOString() : null, deviceId);
+    const count = countForged(req.ip);
+    // the audit log cannot be emptied, so a flood is recorded once per window, not once per request
+    if (count <= FORGED_MAX + 1) {
+      if (device)
+        await db.prepare('UPDATE kiosk_devices SET failed_count = failed_count + 1, last_failed_at = ? WHERE device_id = ?').run(nowIso(), deviceId);
+      await audit(db, 'SYSTEM', null, count > FORGED_MAX ? 'DEVICE_AUTH_RATE_LIMITED' : 'DEVICE_AUTH_FAILED', 'kiosk_device', device?.device_id ?? null, {}, 'WARN', req.ip);
     }
+    if (count > FORGED_MAX) return fail(res, 429, 'TOO_MANY_ATTEMPTS', 'Too many attempts');
     return fail(res, 401, 'DEVICE_AUTH_FAILED', 'Device not recognised');
   }
   req.device = device;
@@ -227,10 +255,13 @@ async function resolveToken(req, res) {
     fail(res, 400, 'INVALID_TOKEN', 'This QR code is not valid');
     return null;
   }
+  if (req.device.status !== 'ACTIVE' || !req.device.cinema_id) {
+    fail(res, 403, 'DEVICE_NEEDS_BRANCH', STAFF_MESSAGE);
+    return null;
+  }
   const db = getDb();
-  await sweep(db);
   const hash = K.hmac(PEPPER, token);
-  const kt = await db.prepare('SELECT * FROM kiosk_tickets WHERE token_hash = ?').get(hash);
+  let kt = await db.prepare('SELECT * FROM kiosk_tickets WHERE token_hash = ?').get(hash);
   if (!kt) {
     const old = await db.prepare('SELECT kiosk_ticket_id FROM kiosk_tickets WHERE prev_token_hash = ?').get(hash);
     fail(res, old ? 410 : 404, old ? 'TOKEN_ROTATED' : 'NOT_FOUND', 'This QR code cannot be used');
@@ -241,6 +272,15 @@ async function resolveToken(req, res) {
     fail(res, 404, 'NOT_FOUND', 'This QR code cannot be used');
     return null;
   }
+  // Another cinema's ticket: no details go back and nothing about the ticket changes.
+  // Branch activity is deliberately not checked here: a ticket already sold stays printable.
+  if (Number(b.cinema_id) !== Number(req.device.cinema_id)) {
+    await audit(db, 'DEVICE', req.device.device_id, 'WRONG_CINEMA', 'kiosk_ticket', kt.kiosk_ticket_id, {}, 'WARN', req.ip);
+    fail(res, 403, 'WRONG_CINEMA', STAFF_MESSAGE);
+    return null;
+  }
+  await sweep(db);
+  kt = await db.prepare('SELECT * FROM kiosk_tickets WHERE kiosk_ticket_id = ?').get(kt.kiosk_ticket_id);
 
   let reviewRequired = await flagged(db, b.booking_id);
   // payment recorded on a booking that was already cancelled or expired -> review
@@ -266,7 +306,8 @@ async function resolveToken(req, res) {
   return { db, kt, b, result };
 }
 
-router.post('/api/kiosk/verify', rateLimit({ max: 60 }), deviceAuth, async (req, res) => {
+// The limit comes after the signature check, so unsigned traffic cannot use up a kiosk's allowance.
+router.post('/api/kiosk/verify', deviceAuth, requireKioskStaff, rateLimit({ max: 60 }), async (req, res) => {
   const r = await resolveToken(req, res);
   if (!r) return;
   res.json({ result: r.result, ticket: r.result === 'REVIEW_REQUIRED' ? undefined : await ticketView(r.db, r.b) });
@@ -285,7 +326,7 @@ function saveEvent(db, e) {
       e.evidence ? JSON.stringify(e.evidence) : null, nowIso());
 }
 
-router.post('/api/kiosk/print-start', deviceAuth, async (req, res) => {
+router.post('/api/kiosk/print-start', deviceAuth, requireKioskStaff, async (req, res) => {
   const key = req.get('Idempotency-Key');
   if (!key) return fail(res, 400, 'BAD_REQUEST', 'Missing idempotency key');
   const r = await resolveToken(req, res);
@@ -307,7 +348,7 @@ router.post('/api/kiosk/print-start', deviceAuth, async (req, res) => {
   res.json(body);
 });
 
-router.post('/api/kiosk/print-result', deviceAuth, async (req, res) => {
+router.post('/api/kiosk/print-result', deviceAuth, requireKioskStaff, async (req, res) => {
   const key = req.get('Idempotency-Key');
   const { printSessionId, outcome, evidence } = req.body || {};
   if (!key || !['COMPLETED', 'NOT_STARTED', 'UNKNOWN', 'FAILED'].includes(outcome)) return fail(res, 400, 'BAD_REQUEST', 'Invalid print result');
@@ -369,18 +410,82 @@ router.post(
 
 const manager = [auth, role('MANAGER')];
 
+const cinemaExists = async (db, id) => Number.isInteger(id) && id > 0 && !!(await db.prepare('SELECT cinema_id FROM cinemas WHERE cinema_id = ?').get(id));
+const findDevice = (db, id) => db.prepare('SELECT * FROM kiosk_devices WHERE device_id = ?').get(Number(id) || 0);
+const CODE_MINUTES = 15;
+const newCode = () => ({ setupCode: K.newSetupCode(), expiresAt: new Date(Date.now() + CODE_MINUTES * 60_000).toISOString() });
+
 router.post('/api/manager/kiosks', ...manager, async (req, res) => {
   const label = String(req.body?.label || '').trim();
   if (!label) return fail(res, 400, 'BAD_REQUEST', 'A label is required');
   const db = getDb();
+  const cinemaId = Number(req.body?.cinemaId);
+  if (!(await cinemaExists(db, cinemaId))) return fail(res, 400, 'BAD_CINEMA', 'Choose a cinema');
   if (await db.prepare('SELECT device_id FROM kiosk_devices WHERE label = ?').get(label)) return fail(res, 409, 'LABEL_TAKEN', 'That label is already used');
-  const setupCode = K.newSetupCode();
-  const expiresAt = new Date(Date.now() + 15 * 60_000).toISOString();
+  const { setupCode, expiresAt } = newCode();
   const info = await db
-    .prepare('INSERT INTO kiosk_devices (label,location,setup_code_hash,setup_code_expires_at,created_by,created_at) VALUES (?,?,?,?,?,?)')
-    .run(label, String(req.body?.location || ''), K.hmac(PEPPER, setupCode), expiresAt, req.user.id, nowIso());
-  await audit(db, 'USER', req.user.id, 'CREATE_DEVICE', 'kiosk_device', info.lastInsertRowid);
+    .prepare('INSERT INTO kiosk_devices (label,location,cinema_id,setup_code_hash,setup_code_expires_at,created_by,created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(label, String(req.body?.location || ''), cinemaId, K.hmac(PEPPER, setupCode), expiresAt, req.user.id, nowIso());
+  await audit(db, 'USER', req.user.id, 'CREATE_DEVICE', 'kiosk_device', info.lastInsertRowid, { cinemaId });
   res.set('Cache-Control', 'no-store').json({ deviceId: info.lastInsertRowid, setupCode, expiresAt });
+});
+
+// No keys or hashes leave the server.
+router.get('/api/manager/kiosks', ...manager, async (req, res) => {
+  const db = getDb();
+  const rows = await db
+    .prepare(
+      `SELECT d.device_id, d.label, d.location, d.status, d.cinema_id, c.name AS cinema, d.last_seen_at, d.locked_until,
+              d.failed_count, d.last_failed_at, d.agent_version
+       FROM kiosk_devices d LEFT JOIN cinemas c ON c.cinema_id = d.cinema_id
+       ORDER BY d.device_id`
+    )
+    .all();
+  const branches = await branchesByCinema(db);
+  res.json(rows.map((d) => ({ ...d, locked: locked(d), branch: branches.get(Number(d.cinema_id)) || null })));
+});
+
+// A new one-time code for the same device, to set its PC up again. The old key works until the code is used.
+router.post('/api/manager/kiosks/:id/setup-code', ...manager, async (req, res) => {
+  const db = getDb();
+  const device = await findDevice(db, req.params.id);
+  if (!device) return fail(res, 404, 'NOT_FOUND', 'Device not found');
+  if (device.status === 'REVOKED') return fail(res, 409, 'DEVICE_REVOKED', 'This kiosk was revoked');
+  if (!device.cinema_id) return fail(res, 409, 'DEVICE_NEEDS_BRANCH', 'Assign a cinema first');
+  if (locked(device)) return fail(res, 423, 'DEVICE_LOCKED', 'Unlock this kiosk first');
+  const { setupCode, expiresAt } = newCode();
+  await db
+    .prepare('UPDATE kiosk_devices SET setup_code_hash = ?, setup_code_expires_at = ?, setup_code_used_at = NULL WHERE device_id = ?')
+    .run(K.hmac(PEPPER, setupCode), expiresAt, device.device_id);
+  await audit(db, 'USER', req.user.id, 'ISSUE_SETUP_CODE', 'kiosk_device', device.device_id);
+  res.set('Cache-Control', 'no-store').json({ deviceId: device.device_id, setupCode, expiresAt });
+});
+
+router.post('/api/manager/kiosks/:id/cinema', ...manager, async (req, res) => {
+  const db = getDb();
+  const cinemaId = Number(req.body?.cinemaId);
+  if (!(await cinemaExists(db, cinemaId))) return fail(res, 400, 'BAD_CINEMA', 'Choose a cinema');
+  const device = await findDevice(db, req.params.id);
+  if (!device) return fail(res, 404, 'NOT_FOUND', 'Device not found');
+  const r = await db
+    .prepare(
+      `UPDATE kiosk_devices SET cinema_id = ?, status = CASE WHEN status = 'NEEDS_BRANCH' THEN 'ACTIVE' ELSE status END
+       WHERE device_id = ? AND status <> 'REVOKED'`
+    )
+    .run(cinemaId, device.device_id);
+  if (r.changes !== 1) return fail(res, 409, 'DEVICE_REVOKED', 'This kiosk was revoked');
+  await audit(db, 'USER', req.user.id, 'ASSIGN_CINEMA', 'kiosk_device', device.device_id, { from: device.cinema_id ?? null, to: cinemaId }, 'WARN');
+  res.json({ ok: true });
+});
+
+router.post('/api/manager/kiosks/:id/unlock', ...manager, async (req, res) => {
+  const db = getDb();
+  const r = await db
+    .prepare('UPDATE kiosk_devices SET locked_until = NULL, failed_count = 0, lock_count = 0 WHERE device_id = ?')
+    .run(Number(req.params.id) || 0);
+  if (r.changes !== 1) return fail(res, 404, 'NOT_FOUND', 'Device not found');
+  await audit(db, 'USER', req.user.id, 'UNLOCK_DEVICE', 'kiosk_device', Number(req.params.id), {}, 'WARN');
+  res.json({ ok: true });
 });
 
 router.post('/api/manager/kiosks/:id/revoke', ...manager, async (req, res) => {

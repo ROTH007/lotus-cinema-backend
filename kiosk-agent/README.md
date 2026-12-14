@@ -9,7 +9,9 @@ No dependencies. Node 18+.
 2. On the **test** backend set (names only, choose your own values):
    `KIOSK_ENABLED_SERVER=true`, `KIOSK_TOKEN_PEPPER`, `KIOSK_ALLOW_MOCK_PRINTER=true`, `BAKONG_MODE=sandbox`.
    Never set the last two in production. The first two stay unset in production until approved.
-3. As a manager: `POST /api/manager/kiosks {"label":"Front desk"}` returns a one-time setup code (15 minutes).
+3. As a manager: `POST /api/manager/kiosks {"label":"Front desk","cinemaId":1}` returns a one-time setup code (15 minutes).
+   The kiosk then prints tickets for that cinema only. To set the same kiosk up again, use
+   `POST /api/manager/kiosks/:id/setup-code`. Staff must unlock the kiosk screen before it can scan or print.
 4. On the kiosk PC: `node agent.js enroll <setupCode> --backend https://<test-backend>` then `node agent.js`.
 5. Frontend: `npm run dev -- --port 5175`, open `http://localhost:5175/kiosk`.
 

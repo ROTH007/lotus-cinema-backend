@@ -90,6 +90,10 @@ async function initDb() {
   if (!USE_ORACLE && !USE_POSTGRES) {
     const kiosk = require('../kiosk/schema');
     await h.exec(kiosk.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + kiosk.SQLITE_TRIGGERS);
+    // columns added after the first kiosk release; a demo database made before then lacks them
+    const have = (await h.prepare('PRAGMA table_info(kiosk_devices)').all()).map((col) => col.name);
+    for (const [name, type] of [['cinema_id', 'INTEGER REFERENCES cinemas(cinema_id)'], ['lock_count', 'INTEGER NOT NULL DEFAULT 0'], ['last_failed_at', 'TEXT']])
+      if (!have.includes(name)) await h.exec(`ALTER TABLE kiosk_devices ADD COLUMN ${name} ${type}`);
   }
   return h;
 }

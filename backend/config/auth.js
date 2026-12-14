@@ -48,7 +48,7 @@ function requireKioskStaff(req, res, next) {
   } catch {
     // missing, forged or expired
   }
-  res.status(401).json({ error: 'Kiosk staff login required' });
+  res.status(401).json({ error: 'Kiosk staff login required', code: 'STAFF_LOGIN_REQUIRED' });
 }
 
 module.exports = { sign, auth, managerOnly, signKioskStaff, requireKioskStaff, KIOSK_STAFF_SECONDS };

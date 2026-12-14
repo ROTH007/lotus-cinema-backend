@@ -28,7 +28,8 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
   const prints = new Map(); // printId -> { printSessionId, startedAt }
   let queue = Promise.resolve(); // one backend call at a time, so counters arrive in order
 
-  function callBackend(route, body, idempotencyKey) {
+  // `staff` is the Authorization header the kiosk page sent; it is passed on and never stored.
+  function callBackend(route, body, staff, idempotencyKey) {
     const run = queue.then(async () => {
       config.counter = (config.counter || 0) + 1;
       saveConfig(config);
@@ -37,6 +38,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
+          ...(staff ? { Authorization: staff } : {}),
           'X-Kiosk-Device': String(config.deviceId),
           'X-Kiosk-Counter': String(config.counter),
           'X-Kiosk-Ts': signed.ts,
@@ -59,23 +61,26 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
   const routes = {
     'GET /agent/v1/status': async () => [200, { ready: !!config.deviceId, version: VERSION }],
 
-    'POST /agent/v1/scan': async ({ token }) => {
+    'POST /agent/v1/scan': async ({ token }, staff) => {
       prune();
-      const { status, data } = await callBackend('/api/kiosk/verify', { token: String(token || '') });
+      const { status, data } = await callBackend('/api/kiosk/verify', { token: String(token || '') }, staff);
       if (status !== 200) return [status, { code: data.code || 'BACKEND_ERROR' }];
       const verifyId = `v_${crypto.randomBytes(9).toString('hex')}`;
       scans.set(verifyId, { token: String(token), result: data.result, at: Date.now() });
       return [200, { verifyId, result: data.result, ticket: data.ticket }];
     },
 
-    'POST /agent/v1/print': async ({ verifyId }) => {
+    'POST /agent/v1/print': async ({ verifyId }, staff) => {
       prune();
       const scan = scans.get(verifyId);
       if (!scan || scan.result !== 'VALID') return [409, { code: 'NOT_VERIFIED' }];
       // a double tap returns the first answer
       scan.print ||= (async () => {
-        const { status, data } = await callBackend('/api/kiosk/print-start', { token: scan.token }, `start-${verifyId}`);
-        if (status !== 200) return [status, { code: data.code || 'BACKEND_ERROR' }];
+        const { status, data } = await callBackend('/api/kiosk/print-start', { token: scan.token }, staff, `start-${verifyId}`);
+        if (status !== 200) {
+          if (status === 401) scan.print = undefined; // unlock again, then retry
+          return [status, { code: data.code || 'BACKEND_ERROR' }];
+        }
         const printId = `p_${crypto.randomBytes(9).toString('hex')}`;
         prints.set(printId, { printSessionId: data.printSessionId, startedAt: new Date().toISOString() });
         return [200, { printId, ticket: data.ticket }];
@@ -83,7 +88,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
       return scan.print;
     },
 
-    'POST /agent/v1/print/result': async ({ printId, completed }) => {
+    'POST /agent/v1/print/result': async ({ printId, completed }, staff) => {
       const job = prints.get(printId);
       if (!job) return [404, { code: 'UNKNOWN_PRINT' }];
       // shortcut: the browser print dialog cannot prove paper came out (evidence is marked mock);
@@ -101,7 +106,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
           mock: true,
         },
       };
-      const { status, data } = await callBackend('/api/kiosk/print-result', body, `result-${printId}`);
+      const { status, data } = await callBackend('/api/kiosk/print-result', body, staff, `result-${printId}`);
       return [status, status === 200 ? { printStatus: data.printStatus } : { code: data.code || 'BACKEND_ERROR' }];
     },
   };
@@ -118,7 +123,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
     res.setHeader('Vary', 'Origin');
     if (req.method === 'OPTIONS') {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
       res.setHeader('Access-Control-Allow-Private-Network', 'true');
       return send(204);
     }
@@ -138,7 +143,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
         return send(400, { code: 'BAD_REQUEST' });
       }
       try {
-        const [status, data] = await handler(body || {});
+        const [status, data] = await handler(body || {}, req.headers.authorization);
         send(status, data);
       } catch (e) {
         console.error('Agent error:', e.message);
@@ -166,7 +171,8 @@ async function enroll(setupCode, backendUrl) {
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`Enrollment failed: ${data.code || res.status}`);
   fs.writeFileSync(KEY, privateKey, { mode: 0o600 });
-  writeConfig({ backendUrl, deviceId: data.deviceId, counter: 0 });
+  // a kiosk set up again carries on from the server's counter; starting at 0 would look like a replay
+  writeConfig({ backendUrl, deviceId: data.deviceId, counter: data.counter || 0 });
   console.log(`Enrolled as device ${data.deviceId}. Key stored in ${KEY}`);
 }
 
