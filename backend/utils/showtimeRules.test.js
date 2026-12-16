@@ -172,6 +172,20 @@ test('temporarily closed: its showtimes stay listed (movie detail and by-date)',
   assert.deepStrictEqual(detail.body.showtimes.map((s) => s.showtime_id).sort(), [1, 4]);
 });
 
+// Both flags set on cinema 1: status TEMPORARILY_CLOSED wins over is_active = 0.
+const BOTH = CLOSE_ONE + "UPDATE branches SET is_active = 0 WHERE branch_id = 7; INSERT INTO branches (branch_id, name, address, cinema_id, is_active, sort_order, status) VALUES (9, 'Other', 'x', 3, 1, 2, 'ACTIVE');"
+
+test('temporarily closed AND is_active = 0: TEMP code wins; create refused; listed; edit allowed; others unaffected', async (t) => {
+  is(await book(t, 1, 101, { seed: BOTH }), TEMP);
+  is(await call(t, '/showtimes', { movieId: 1, hallId: 11, date: DAY, time: '10:00' }, { seed: BOTH }), TEMP);
+  const day = await call(t, `/showtimes/by-date/${DAY}`, undefined, { seed: BOTH });
+  assert.deepStrictEqual(day.body.map((m) => [m.id, m.showCount]), [[1, 2]]);
+  const detail = await call(t, '/movies/1', undefined, { seed: BOTH });
+  assert.deepStrictEqual(detail.body.showtimes.map((s) => s.showtime_id).sort(), [1, 4]);
+  assert.strictEqual((await edit(t, 1, DAY, '10:00', 9, BOTH)).status, 200);
+  assert.strictEqual((await book(t, 4, 104, { seed: BOTH })).status, 200); // cinema 3, its own ACTIVE branch
+});
+
 test('temporarily closed: an INACTIVE status stops showtime create with its own code', async (t) => {
   const seed = WITH_STATUS + "UPDATE branches SET status = 'INACTIVE' WHERE branch_id = 7;";
   const r = await call(t, '/showtimes', { movieId: 1, hallId: 11, date: DAY, time: '10:00' }, { seed });
