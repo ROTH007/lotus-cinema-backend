@@ -46,13 +46,12 @@ npm install
 npm run dev               # → http://localhost:5173
 ```
 
-**Demo logins**
+**Accounts**
 
-| Role | Email | Password |
-|---|---|---|
-| Manager | manager@lotus.com | manager123 |
-| Customer | sophea@mail.com | user123 |
-| Customer | dara@mail.com | user123 |
+The seed creates no users. Customers register in the app. Create the first manager in the database:
+insert a user with role `MANAGER` and a bcrypt hash you generate yourself, for example
+`node -e "console.log(require('bcryptjs').hashSync(process.argv[1], 10))" <your-password>`.
+On an empty database the startup log says `no manager user: create one through the database`.
 
 ---
 

@@ -20,7 +20,7 @@ const c = { ok: '\x1b[32m✓\x1b[0m', no: '\x1b[31m✗\x1b[0m', warn: '\x1b[33m!
     console.log('\n    Create backend/.env  (copy .env.example) with:');
     console.log('      USE_ORACLE=true');
     console.log('      ORA_USER=lotus');
-    console.log('      ORA_PASSWORD=lotus123');
+    console.log('      ORA_PASSWORD=<your Oracle password>');
     console.log('      ORA_CONNECT=localhost:1521/XEPDB1\n');
     process.exit(1);
   }

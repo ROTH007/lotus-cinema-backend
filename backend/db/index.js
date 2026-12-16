@@ -136,7 +136,7 @@ async function connectDb() {
   }
 
   const Database = require('better-sqlite3');
-  const file = path.join(__dirname, 'lotus.db');
+  const file = process.env.LOTUS_DB_FILE || path.join(__dirname, 'lotus.db'); // the override is for tests
   const firstRun = !fs.existsSync(file);
   db = new Database(file);
   db.pragma('journal_mode = WAL');
@@ -873,13 +873,7 @@ async function seed() {
     hins.run(3, 'Hall A', 'STANDARD', 2, 8, 12, 96);          // 96 seats, floor 2
     for (let h = 1; h <= 4; h++) genSeats(h);
 
-    // Users
-    const uins = db.prepare(
-      'INSERT INTO users (username,email,password_hash,role,full_name) VALUES (?,?,?,?,?)'
-    );
-    uins.run('manager', 'manager@lotus.com', bcrypt.hashSync('manager123', 10), 'MANAGER', 'Lotus Manager');
-    uins.run('sophea', 'sophea@mail.com', bcrypt.hashSync('user123', 10), 'CUSTOMER', 'Sophea Chan');
-    uins.run('dara', 'dara@mail.com', bcrypt.hashSync('user123', 10), 'CUSTOMER', 'Dara Kim');
+    // Users: none are seeded. Customers register in the app; a manager is created through the database.
 
     // Genres
     const gins = db.prepare('INSERT INTO genres (genre_name, genre_name_km) VALUES (?,?)');
@@ -988,7 +982,8 @@ async function seed() {
     await createShowtime(mv, hall, d(day), time, price, screen);
   }
 
-  console.log('  seeded: 39 movies, 16 genres, 19 menu items, 3 users, 7 showtimes, 4 halls x 96 seats');
+  console.log('  seeded: 39 movies, 16 genres, 19 menu items, 7 showtimes, 4 halls x 96 seats');
+  console.log('  no manager user: create one through the database');
 }
 
 /*
@@ -1025,15 +1020,7 @@ async function seedPg(handle) {
   }
   for (let hallId = 1; hallId <= 4; hallId++) await genSeatsPg(handle, hallId);
 
-  await handle
-    .prepare('INSERT INTO users (username,email,password_hash,role,full_name) VALUES (?,?,?,?,?)')
-    .run('manager', 'manager@lotus.com', bcrypt.hashSync('manager123', 10), 'MANAGER', 'Lotus Manager');
-  await handle
-    .prepare('INSERT INTO users (username,email,password_hash,role,full_name) VALUES (?,?,?,?,?)')
-    .run('sophea', 'sophea@mail.com', bcrypt.hashSync('user123', 10), 'CUSTOMER', 'Sophea Chan');
-  await handle
-    .prepare('INSERT INTO users (username,email,password_hash,role,full_name) VALUES (?,?,?,?,?)')
-    .run('dara', 'dara@mail.com', bcrypt.hashSync('user123', 10), 'CUSTOMER', 'Dara Kim');
+  // Users: none are seeded. Customers register in the app; a manager is created through the database.
 
   const genreId = {};
   for (const g of genres) {
@@ -1141,7 +1128,8 @@ async function seedPg(handle) {
     await createShowtime(mv, hall, d(day), time, price, screen);
   }
 
-  console.log('  seeded (Postgres): 39 movies, 16 genres, 19 menu items, 3 users, 18 showtimes, 4 halls');
+  console.log('  seeded (Postgres): 39 movies, 16 genres, 19 menu items, 18 showtimes, 4 halls');
+  console.log('  no manager user: create one through the database');
 }
 
 module.exports = { initDb, getDb, genSeats, createShowtime, USE_ORACLE, USE_POSTGRES };
