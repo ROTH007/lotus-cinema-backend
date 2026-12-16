@@ -143,6 +143,14 @@ test('inactive branch: a ticket already sold can still be printed, and stays pai
   assert.deepStrictEqual(row('SELECT status FROM bookings WHERE booking_id = 1'), { status: 'CONFIRMED' });
 });
 
+test('temporarily closed branch: a ticket already sold still verifies and prints', async (t) => {
+  const s = await setup(t);
+  db.raw.exec("ALTER TABLE branches ADD COLUMN status TEXT NOT NULL DEFAULT 'ACTIVE'; UPDATE branches SET status = 'TEMPORARILY_CLOSED' WHERE cinema_id = 1");
+  assert.strictEqual((await verify(s, TICKET)).body.result, 'VALID');
+  const r = await start(s, TICKET);
+  assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+});
+
 test('binding: the same ticket cannot be printed twice', async (t) => {
   const s = await setup(t);
   assert.strictEqual((await start(s, TICKET)).status, 200);

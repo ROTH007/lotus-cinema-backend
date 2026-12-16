@@ -143,6 +143,45 @@ for (const [name, showtimeId, seat, options] of [
   });
 }
 
+/* ---------------- branches.status: TEMPORARILY_CLOSED ---------------- */
+
+const WITH_STATUS = "ALTER TABLE branches ADD COLUMN status TEXT NOT NULL DEFAULT 'ACTIVE';";
+const CLOSE_ONE = WITH_STATUS + "UPDATE branches SET status = 'TEMPORARILY_CLOSED' WHERE branch_id = 7;";
+const TEMP = [409, 'BRANCH_TEMP_CLOSED', 'សាខានេះបិទជាបណ្ដោះអាសន្ន'];
+
+test('temporarily closed: booking is rejected with BRANCH_TEMP_CLOSED and nothing is written', async (t) => {
+  const r = await book(t, 1, 101, { seed: CLOSE_ONE });
+  is(r, TEMP);
+  assert.strictEqual(db.raw.prepare('SELECT COUNT(*) AS n FROM bookings').get().n, 0);
+});
+
+test('temporarily closed: create showtime is rejected', async (t) => {
+  is(await call(t, '/showtimes', { movieId: 1, hallId: 11, date: DAY, time: '10:00' }, { seed: CLOSE_ONE }), TEMP);
+  assert.strictEqual(created.length, 0);
+});
+
+test('temporarily closed: edit showtime is rejected and the row is unchanged', async (t) => {
+  is(await edit(t, 1, DAY, '10:00', 9, CLOSE_ONE), TEMP);
+  assert.deepStrictEqual(row(1), { show_date: DAY, start_time: '19:00', base_price: 5 });
+});
+
+test('temporarily closed: an inactive status also stops showtime create (INACTIVE code)', async (t) => {
+  const seed = WITH_STATUS + "UPDATE branches SET status = 'INACTIVE' WHERE branch_id = 7;";
+  const r = await call(t, '/showtimes', { movieId: 1, hallId: 11, date: DAY, time: '10:00' }, { seed });
+  is(r, [409, 'BRANCH_INACTIVE', 'សាខានេះមិនបើកសម្រាប់កក់ទេ']);
+});
+
+test('temporarily closed: an ACTIVE branch still books, creates and edits', async (t) => {
+  assert.strictEqual((await book(t, 1, 101, { seed: WITH_STATUS })).status, 200);
+  assert.strictEqual((await call(t, '/showtimes', { movieId: 1, hallId: 11, date: DAY, time: '10:00' }, { seed: WITH_STATUS })).status, 200);
+  assert.strictEqual((await edit(t, 1, DAY, '10:00', 9, WITH_STATUS)).status, 200);
+});
+
+test('temporarily closed: other cinemas are unaffected', async (t) => {
+  assert.strictEqual((await book(t, 4, 104, { seed: CLOSE_ONE })).status, 200); // no linked branch
+  is(await book(t, 2, 102, { seed: CLOSE_ONE }), [409, 'BRANCH_INACTIVE', 'សាខានេះមិនបើកសម្រាប់កក់ទេ']);
+});
+
 test('inactive branch: its showtimes are not listed, so a movie only there drops off the homepage', async (t) => {
   // the homepage reads these two: per-day movie list, and each movie's showtimes
   const day = await call(t, `/showtimes/by-date/${DAY}`);

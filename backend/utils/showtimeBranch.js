@@ -1,6 +1,6 @@
 // The public branch of a showtime: showtime -> hall -> cinema -> branches.cinema_id.
 // Only active branches. Two active branches on one cinema: the first in sort order wins.
-const { isMissingTable } = require('./dbErrors');
+const { isMissingTable, isMissingColumn } = require('./dbErrors');
 
 // Map of cinema_id -> branch. Empty while the branches table has not been created (see routes/branches.js).
 async function branchesByCinema(db) {
@@ -31,17 +31,42 @@ async function branchesByCinema(db) {
   return map;
 }
 
-// Cinemas whose linked branches are all switched off. A cinema with no linked branch stays open.
+// Cinemas with no open branch, as Map(cinema_id -> reply code). A cinema with no linked branch stays open.
+// A branch is open only when is_active = 1 and status = 'ACTIVE'. A cinema with a TEMPORARILY_CLOSED branch
+// answers BRANCH_TEMP_CLOSED, any other closed one BRANCH_INACTIVE. Without the status column (before
+// sql/branch_status migration) only is_active counts.
 async function closedCinemas(db) {
+  let rows;
   try {
-    const rows = await db
-      .prepare('SELECT cinema_id FROM branches WHERE cinema_id IS NOT NULL GROUP BY cinema_id HAVING MAX(is_active) = 0')
-      .all();
-    return new Set(rows.map((r) => Number(r.cinema_id)));
+    rows = await db.prepare('SELECT cinema_id, is_active, status FROM branches WHERE cinema_id IS NOT NULL').all();
   } catch (e) {
-    if (isMissingTable(e)) return new Set();
-    throw e;
+    if (!isMissingColumn(e) && !isMissingTable(e)) throw e;
+    if (isMissingTable(e)) return new Map();
+    try {
+      rows = await db.prepare('SELECT cinema_id, is_active FROM branches WHERE cinema_id IS NOT NULL').all();
+    } catch (e2) {
+      if (isMissingTable(e2)) return new Map();
+      throw e2;
+    }
   }
+  const state = new Map(); // cinema_id -> 'OPEN' | BRANCH_TEMP_CLOSED | BRANCH_INACTIVE
+  for (const r of rows) {
+    const id = Number(r.cinema_id);
+    const open = Number(r.is_active) === 1 && (r.status === undefined || r.status === null || r.status === 'ACTIVE');
+    const next = open ? 'OPEN' : r.status === 'TEMPORARILY_CLOSED' ? 'BRANCH_TEMP_CLOSED' : 'BRANCH_INACTIVE';
+    const prev = state.get(id);
+    if (prev === 'OPEN' || next === 'OPEN') state.set(id, 'OPEN');
+    else if (prev === 'BRANCH_TEMP_CLOSED' || next === 'BRANCH_TEMP_CLOSED') state.set(id, 'BRANCH_TEMP_CLOSED');
+    else state.set(id, next);
+  }
+  for (const [id, v] of state) if (v === 'OPEN') state.delete(id);
+  return state;
 }
 
-module.exports = { branchesByCinema, closedCinemas };
+// The 409 body for a closed cinema's code from closedCinemas().
+const CLOSED_BODY = {
+  BRANCH_INACTIVE: { error: 'សាខានេះមិនបើកសម្រាប់កក់ទេ', code: 'BRANCH_INACTIVE' },
+  BRANCH_TEMP_CLOSED: { error: 'សាខានេះបិទជាបណ្ដោះអាសន្ន', code: 'BRANCH_TEMP_CLOSED' },
+};
+
+module.exports = { branchesByCinema, closedCinemas, CLOSED_BODY };
