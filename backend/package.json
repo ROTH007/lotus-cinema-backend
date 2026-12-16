@@ -8,7 +8,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "check": "node check-oracle.js",
-    "test": "node --test db/seed.test.js routes/auth.login.test.js kiosk/kiosk.test.js kiosk/binding.test.js utils/showtimeStart.test.js utils/showtimeBranch.test.js utils/showtimeHall.test.js utils/showtimeRules.test.js utils/roleFromDb.test.js ../kiosk-agent/agent.test.js"
+    "test": "node --test db/seed.test.js routes/auth.login.test.js kiosk/kiosk.test.js kiosk/binding.test.js utils/showtimeStart.test.js utils/showtimeBranch.test.js utils/showtimeHall.test.js utils/showtimeRules.test.js utils/roleFromDb.test.js routes/branchClosure.test.js ../kiosk-agent/agent.test.js"
   },
   "dependencies": {
     "bakong-khqr": "1.0.20",

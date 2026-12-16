@@ -28,6 +28,7 @@ app.use('/api/images', require('./routes/images'));
 app.use('/api/coupons', require('./routes/coupons'));
 app.use('/api/offers', require('./routes/offers'));
 app.use('/api/branches', require('./routes/branches'));
+app.use('/api', require('./routes/branchClosure')); // closure requests: /api/branches/:id/closure-requests, /api/branch-closure-requests
 
 // Kiosk Phase 2: off unless KIOSK_ENABLED_SERVER=true, and never without the token pepper.
 if (process.env.KIOSK_ENABLED_SERVER === 'true') {
