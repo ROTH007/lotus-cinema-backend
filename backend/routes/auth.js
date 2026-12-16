@@ -39,10 +39,9 @@ router.post('/login', async (req, res) => {
   const user = await db
     .prepare('SELECT * FROM users WHERE email = ? OR username = ?')
     .get(email, email);
-  // Accounts created through Google sign-in have no password.
-  if (user && !user.password_hash)
-    return res.status(400).json({ error: 'Use Google sign-in for this account' });
-  if (!user || !bcrypt.compareSync(password, user.password_hash))
+  // No such user, or one with no password (Google sign-in accounts): the same answer as a wrong password,
+  // so nothing shows whether an account exists, and bcrypt never sees an empty hash.
+  if (!user || !user.password_hash || !bcrypt.compareSync(password, user.password_hash))
     return res.status(401).json({ error: 'Wrong email or password' });
   res.json({ token: sign(user), user: publicUser(user) });
 });
