@@ -63,10 +63,16 @@ async function closedCinemas(db) {
   return state;
 }
 
+// Cinemas hidden from public lists: only the INACTIVE ones. A temporarily closed branch keeps its showtimes listed.
+async function hiddenCinemas(db) {
+  const closed = await closedCinemas(db);
+  return new Set([...closed].filter(([, code]) => code === 'BRANCH_INACTIVE').map(([id]) => id));
+}
+
 // The 409 body for a closed cinema's code from closedCinemas().
 const CLOSED_BODY = {
   BRANCH_INACTIVE: { error: 'សាខានេះមិនបើកសម្រាប់កក់ទេ', code: 'BRANCH_INACTIVE' },
-  BRANCH_TEMP_CLOSED: { error: 'សាខានេះបិទជាបណ្ដោះអាសន្ន', code: 'BRANCH_TEMP_CLOSED' },
+  BRANCH_TEMP_CLOSED: { error: 'សាខានេះបានបិទបណ្ដោះអាសន្ន។ បច្ចុប្បន្ន មិនអាចធ្វើការកក់ថ្មី ឬបង្កើតការបញ្ចាំងថ្មីនៅសាខានេះបានទេ។ ការបញ្ចាំងដែលមានស្រាប់នៅតែបង្ហាញក្នុងបញ្ជី ហើយអតិថិជនដែលមានសំបុត្រត្រឹមត្រូវនៅតែអាចចូលទស្សនាបានតាមលក្ខខណ្ឌធម្មតា។', code: 'BRANCH_TEMP_CLOSED' },
 };
 
-module.exports = { branchesByCinema, closedCinemas, CLOSED_BODY };
+module.exports = { branchesByCinema, closedCinemas, hiddenCinemas, CLOSED_BODY };

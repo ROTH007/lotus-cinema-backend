@@ -2,7 +2,7 @@ const express = require('express');
 const { getDb, createShowtime } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 const { hasStarted } = require('../utils/showtimeStart');
-const { branchesByCinema, closedCinemas, CLOSED_BODY } = require('../utils/showtimeBranch');
+const { branchesByCinema, closedCinemas, hiddenCinemas, CLOSED_BODY } = require('../utils/showtimeBranch');
 const { showStart, parseRuntime } = require('../kiosk/judge');
 
 const { asyncRouter } = require('../utils/asyncHandler');
@@ -56,7 +56,7 @@ router.get('/meta/halls', auth, managerOnly, async (req, res) => {
 // Public: powers the "Now Showing" date strip on the homepage.
 router.get('/by-date/:date', async (req, res) => {
   const db = getDb();
-  const closed = [...(await closedCinemas(db)).keys()];
+  const closed = [...(await hiddenCinemas(db))];
   const openHalls = closed.length
     ? `AND st.hall_id NOT IN (SELECT hall_id FROM halls WHERE cinema_id IN (${closed.map(() => '?').join(',')}))`
     : '';
@@ -189,8 +189,6 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
   const db = getDb();
   const id = req.params.id;
   const old = await db.prepare('SELECT movie_id, hall_id, show_date, start_time FROM showtimes WHERE showtime_id = ?').get(id);
-  const closed = old && (await closedReply(db, old.hall_id));
-  if (closed) return res.status(409).json(closed);
   if (old && (String(date) !== String(old.show_date) || String(time) !== String(old.start_time))) {
     // Any status but these two counts as a booking: an unpaid hold (PENDING) still has a customer.
     const booked = await db
@@ -226,7 +224,7 @@ async function hallOutside(db, hallId, branchId, cinemaId) {
   return !branch || Number(hall.cinema_id) !== Number(branch.cinema_id);
 }
 
-// 409 when the hall's cinema has no open branch (inactive or temporarily closed).
+// 409 body when the hall's cinema has no open branch (inactive or temporarily closed); used by create only.
 async function closedReply(db, hallId) {
   const hall = await db.prepare('SELECT cinema_id FROM halls WHERE hall_id = ?').get(hallId);
   const code = hall && (await closedCinemas(db)).get(Number(hall.cinema_id));
