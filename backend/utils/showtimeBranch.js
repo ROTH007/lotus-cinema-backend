@@ -4,14 +4,18 @@ const { isMissingTable, isMissingColumn } = require('./dbErrors');
 
 // Map of cinema_id -> branch. Empty while the branches table has not been created (see routes/branches.js).
 async function branchesByCinema(db) {
+  // status needs the sql/branch_status migration; without it every branch reads as ACTIVE.
+  const sql = (cols) =>
+    `SELECT branch_id, name, name_km, address, address_km, map_url, cinema_id${cols} FROM branches
+     WHERE is_active = 1 AND cinema_id IS NOT NULL ORDER BY sort_order, branch_id`;
   let rows;
   try {
-    rows = await db
-      .prepare(
-        `SELECT branch_id, name, name_km, address, address_km, map_url, cinema_id FROM branches
-         WHERE is_active = 1 AND cinema_id IS NOT NULL ORDER BY sort_order, branch_id`
-      )
-      .all();
+    try {
+      rows = await db.prepare(sql(', status')).all();
+    } catch (e) {
+      if (!isMissingColumn(e)) throw e;
+      rows = await db.prepare(sql('')).all();
+    }
   } catch (e) {
     if (isMissingTable(e)) return new Map();
     throw e;
@@ -26,6 +30,7 @@ async function branchesByCinema(db) {
       address: r.address,
       addressKm: r.address_km || r.address,
       mapUrl: r.map_url || '',
+      status: r.status || 'ACTIVE',
     });
   }
   return map;

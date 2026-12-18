@@ -84,7 +84,7 @@ async function api(t, path, body) {
   return json;
 }
 
-const ONE = { id: 7, name: 'Branch One', nameKm: 'Branch One', address: 'Street 1', addressKm: 'Street 1', mapUrl: 'https://maps.example/1' };
+const ONE = { id: 7, name: 'Branch One', nameKm: 'Branch One', address: 'Street 1', addressKm: 'Street 1', mapUrl: 'https://maps.example/1', status: 'ACTIVE' };
 
 test('branch: each showtime carries its own active branch; an inactive one is not listed', async (t) => {
   db = testDb();

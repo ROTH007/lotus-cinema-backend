@@ -15,6 +15,7 @@ const { sign } = require('../config/auth');
 const movies = require('../routes/movies');
 const showtimes = require('../routes/showtimes');
 const bookings = require('../routes/bookings');
+const { branchesByCinema } = require('./showtimeBranch');
 
 const DAY = '2999-01-01';
 
@@ -184,6 +185,14 @@ test('temporarily closed AND is_active = 0: TEMP code wins; create refused; list
   assert.deepStrictEqual(detail.body.showtimes.map((s) => s.showtime_id).sort(), [1, 4]);
   assert.strictEqual((await edit(t, 1, DAY, '10:00', 9, BOTH)).status, 200);
   assert.strictEqual((await book(t, 4, 104, { seed: BOTH })).status, 200); // cinema 3, its own ACTIVE branch
+});
+
+test('temporarily closed: branchesByCinema exposes the status, and ACTIVE when the column is missing', async (t) => {
+  await call(t, `/showtimes/by-date/${DAY}`, undefined, { seed: CLOSE_ONE });
+  const withStatus = await branchesByCinema(db);
+  assert.deepStrictEqual([withStatus.get(1).status, withStatus.size], ['TEMPORARILY_CLOSED', 1]); // still listed
+  await call(t, `/showtimes/by-date/${DAY}`);
+  assert.strictEqual((await branchesByCinema(db)).get(1).status, 'ACTIVE');
 });
 
 test('temporarily closed: an INACTIVE status stops showtime create with its own code', async (t) => {
