@@ -20,13 +20,25 @@ const { getDb } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { str, optText, reqText, imageRef, isHttps, sortOrder, flag, collect } = require('../utils/validate');
-const { isMissingTable } = require('../utils/dbErrors');
+const { isMissingTable, isMissingColumn } = require('../utils/dbErrors');
 const { dropSiteImageIfUnused } = require('../utils/siteImages');
 
 const router = asyncRouter(express.Router());
-const COLUMNS =
+const BASE_COLUMNS =
   'branch_id, name, name_km, address, address_km, phone, hours, hours_km, image_url, map_url, ' +
   'cinema_id, is_active, sort_order, created_at';
+// status is read-only here: it changes only through routes/branchClosure.js (SUPERADMIN approval).
+const COLUMNS = BASE_COLUMNS + ', status';
+
+// Runs read(columns) with status; before the sql/branch_status migration it reruns without it (reads as ACTIVE).
+async function withStatus(read) {
+  try {
+    return await read(COLUMNS);
+  } catch (e) {
+    if (!isMissingColumn(e)) throw e;
+    return read(BASE_COLUMNS);
+  }
+}
 
 const NOT_SET_UP = {
   error: 'Branch tables are not set up on this database yet. Run sql/offers_locations.postgres.sql or sql/offers_locations.oracle.sql first.',
@@ -59,6 +71,7 @@ const toManager = (r) => ({
   mapUrl: r.map_url || '',
   cinemaId: r.cinema_id ? Number(r.cinema_id) : null,
   isActive: Number(r.is_active) === 1,
+  status: r.status || 'ACTIVE',
   sortOrder: Number(r.sort_order) || 0,
   createdAt: r.created_at,
 });
@@ -106,7 +119,7 @@ const bindValues = (v) => [
 router.get('/', async (req, res) => {
   try {
     const rows = await getDb()
-      .prepare(`SELECT ${COLUMNS} FROM branches WHERE is_active = 1 ORDER BY sort_order, branch_id`)
+      .prepare(`SELECT ${BASE_COLUMNS} FROM branches WHERE is_active = 1 ORDER BY sort_order, branch_id`)
       .all();
     res.json({ branches: rows.map(toPublic) });
   } catch (e) {
@@ -119,7 +132,8 @@ router.get('/', async (req, res) => {
 
 router.get('/all', auth, managerOnly, async (req, res) => {
   try {
-    const rows = await getDb().prepare(`SELECT ${COLUMNS} FROM branches ORDER BY sort_order, branch_id`).all();
+    const db = getDb();
+    const rows = await withStatus((cols) => db.prepare(`SELECT ${cols} FROM branches ORDER BY sort_order, branch_id`).all());
     res.json({ branches: rows.map(toManager) });
   } catch (e) {
     if (isMissingTable(e)) return res.status(503).json(NOT_SET_UP);
@@ -139,7 +153,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(...bindValues(v));
-    const row = await db.prepare(`SELECT ${COLUMNS} FROM branches WHERE branch_id = ?`).get(r.lastInsertRowid);
+    const row = await withStatus((cols) => db.prepare(`SELECT ${cols} FROM branches WHERE branch_id = ?`).get(r.lastInsertRowid));
     res.status(201).json({ branch: toManager(row) });
   } catch (e) {
     if (isMissingTable(e)) return res.status(503).json(NOT_SET_UP);
@@ -164,7 +178,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
       )
       .run(...bindValues(v), id);
     if (old.image_url && old.image_url !== v.imageUrl) await dropSiteImageIfUnused(db, old.image_url);
-    const row = await db.prepare(`SELECT ${COLUMNS} FROM branches WHERE branch_id = ?`).get(id);
+    const row = await withStatus((cols) => db.prepare(`SELECT ${cols} FROM branches WHERE branch_id = ?`).get(id));
     res.json({ branch: toManager(row) });
   } catch (e) {
     if (isMissingTable(e)) return res.status(503).json(NOT_SET_UP);
