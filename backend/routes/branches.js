@@ -1,6 +1,6 @@
 // Cinema branches ("Locations"), managed in Manager → Locations.
 //   GET    /api/branches         public  -> { branches[] } the active branches, in order
-//   GET    /api/branches/all     manager -> { branches[] } every branch
+//   GET    /api/branches/all     manager or superadmin (role read from the database) -> { branches[] } every branch
 //   POST   /api/branches         manager -> create
 //   PUT    /api/branches/:id     manager -> update
 //   DELETE /api/branches/:id     manager -> delete (and its uploaded image)
@@ -18,6 +18,8 @@
 const express = require('express');
 const { getDb } = require('../db');
 const { auth, managerOnly } = require('../config/auth');
+const { ROLES } = require('../config/roles');
+const { requireRoleFromDb } = require('../utils/roleFromDb');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { str, optText, reqText, imageRef, isHttps, sortOrder, flag, collect } = require('../utils/validate');
 const { isMissingTable, isMissingColumn } = require('../utils/dbErrors');
@@ -130,7 +132,8 @@ router.get('/', async (req, res) => {
 
 /* ---------------- manager only ---------------- */
 
-router.get('/all', auth, managerOnly, async (req, res) => {
+// Read-only, so a SUPERADMIN may see it (the closure dashboard). Create, edit and delete below stay manager-only.
+router.get('/all', auth, requireRoleFromDb(ROLES.MANAGER, ROLES.SUPERADMIN), async (req, res) => {
   try {
     const db = getDb();
     const rows = await withStatus((cols) => db.prepare(`SELECT ${cols} FROM branches ORDER BY sort_order, branch_id`).all());
