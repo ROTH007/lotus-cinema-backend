@@ -140,7 +140,9 @@ router.get('/me', auth, async (req, res) => {
   const user = await db
     .prepare('SELECT * FROM users WHERE user_id = ?').get(req.user.id);
   if (!user) return res.status(404).json({ error: 'User not found' });
-  res.json(publicUser(user));
+  // The cinema a branch manager is limited to, read fresh from the database (null = head manager or not a manager).
+  // Only here, not in publicUser(): the login payload is kept in the browser and must not be trusted for scope.
+  res.json({ ...publicUser(user), cinemaId: user.cinema_id == null ? null : Number(user.cinema_id) });
 });
 
 function publicUser(u) {

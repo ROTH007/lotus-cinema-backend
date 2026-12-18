@@ -26,6 +26,7 @@ const mount = {
   '/coupons': require('./coupons'),
   '/images': require('./images'),
   '/users': require('./users'),
+  '/auth': require('./auth'),
 };
 
 const DAY = '2999-01-01';
@@ -254,3 +255,13 @@ test('GET /users/managers: SUPERADMIN only, lists the managers with their cinema
   assert.deepStrictEqual(r.body.managers.map((m) => [m.id, m.cinemaId]), [[1, null], [2, 1], [3, 2]]);
   for (const who of ['head', 'm1', 'cust']) assert.strictEqual((await call(t, who, 'GET', '/users/managers')).status, 403, who);
 });
+
+test('GET /auth/me returns the cinema the manager is limited to, read from the database', async (t) => {
+  assert.strictEqual((await call(t, 'm1', 'GET', '/auth/me')).body.cinemaId, 1);
+  assert.strictEqual((await call(t, 'head', 'GET', '/auth/me')).body.cinemaId, null);
+  const moved = await call(t, 'm1', 'GET', '/auth/me', undefined, { sql: 'UPDATE users SET cinema_id = 2 WHERE user_id = 2' });
+  assert.strictEqual(moved.body.cinemaId, 2); // the same token, the new value
+  const noColumn = await call(t, 'm1', 'GET', '/auth/me', undefined, { cinemaColumn: false });
+  assert.strictEqual(noColumn.body.cinemaId, null);
+});
+
