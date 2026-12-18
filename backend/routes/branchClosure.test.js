@@ -16,13 +16,17 @@ function fakeQuery(sql, args) {
   if (state.missingTable && q.includes('branch_closure_requests')) {
     throw new Error('relation "branch_closure_requests" does not exist');
   }
+  if (q.startsWith('SELECT role, cinema_id FROM users')) {
+    const u = state.users[args[0]];
+    return { get: () => (u ? { role: u.role, cinema_id: u.cinema_id ?? null } : undefined) };
+  }
   if (q.startsWith('SELECT role FROM users')) {
     const u = state.users[args[0]];
     return { get: () => (u ? { role: u.role } : undefined) };
   }
-  if (q.startsWith('SELECT branch_id, status FROM branches')) {
+  if (q.startsWith('SELECT branch_id, status, cinema_id FROM branches')) {
     const b = state.branches[args[0]];
-    return { get: () => (b ? { branch_id: b.branch_id, status: b.status } : undefined) };
+    return { get: () => (b ? { branch_id: b.branch_id, status: b.status, cinema_id: b.cinema_id ?? null } : undefined) };
   }
   if (q.startsWith('INSERT INTO branch_closure_requests')) {
     return {
@@ -314,4 +318,36 @@ test('before the table exists the routes answer 503, not 500', async () => {
   const r = await submit(token(2, 'MANAGER'));
   assert.strictEqual(r.status, 503);
   assert.match(r.body.error, /not set up/);
+});
+
+// ---- branch managers (users.cinema_id) ------------------------------------
+const ask = (bearer, branchId) => call('POST', `/api/branches/${branchId}/closure-requests`, bearer, { action: 'CLOSE_TEMP', reason: 'Test closure for flow check' });
+
+test('a branch manager can request only for their own cinema; another cinema or an unknown id is 403, nothing stored', async () => {
+  state.users[6] = { role: 'MANAGER', cinema_id: 1 };
+  state.branches[7].cinema_id = 1;
+  state.branches[8].cinema_id = 2;
+  assert.strictEqual((await ask(token(6, 'MANAGER'), 8)).status, 403);
+  assert.strictEqual((await ask(token(6, 'MANAGER'), 999)).status, 403);
+  assert.strictEqual(state.requests.length, 0);
+  assert.strictEqual((await ask(token(6, 'MANAGER'), 7)).status, 201);
+});
+
+test('a head manager (no cinema_id) can still request for any branch', async () => {
+  state.branches[7].cinema_id = 1;
+  state.branches[8].cinema_id = 2;
+  assert.strictEqual((await ask(token(2, 'MANAGER'), 8)).status, 201);
+  assert.strictEqual((await ask(token(2, 'MANAGER'), 7)).status, 201);
+});
+
+test('the cinema is read from the database: a changed cinema_id applies to an old token at once', async () => {
+  state.users[6] = { role: 'MANAGER', cinema_id: 1 };
+  state.branches[7].cinema_id = 1;
+  state.branches[8].cinema_id = 2;
+  const old = token(6, 'MANAGER');
+  assert.strictEqual((await ask(old, 8)).status, 403);
+  state.users[6].cinema_id = 2; // reassigned after the token was issued
+  assert.strictEqual((await ask(old, 8)).status, 201);
+  state.users[6].cinema_id = null; // made a head manager
+  assert.strictEqual((await ask(old, 7)).status, 201);
 });

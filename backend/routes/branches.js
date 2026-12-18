@@ -1,9 +1,10 @@
 // Cinema branches ("Locations"), managed in Manager → Locations.
 //   GET    /api/branches         public  -> { branches[] } the active branches, in order
 //   GET    /api/branches/all     manager or superadmin (role read from the database) -> { branches[] } every branch
-//   POST   /api/branches         manager -> create
-//   PUT    /api/branches/:id     manager -> update
-//   DELETE /api/branches/:id     manager -> delete (and its uploaded image)
+//   POST   /api/branches         head manager -> create
+//   PUT    /api/branches/:id     head manager -> update
+//   DELETE /api/branches/:id     head manager -> delete (and its uploaded image)
+// A branch manager (users.cinema_id set) sees only their own cinema's branches and cannot create, edit or delete.
 //
 // A branch is display information (name, address, hours, phone, photo, map).
 // cinema_id may link it to a row of `cinemas` (the halls and showtimes side);
@@ -17,9 +18,9 @@
 // public route answers [] and manager routes 503.
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
-const { requireRoleFromDb } = require('../utils/roleFromDb');
+const { scopedRole, headManagerOnly } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { str, optText, reqText, imageRef, isHttps, sortOrder, flag, collect } = require('../utils/validate');
 const { isMissingTable, isMissingColumn } = require('../utils/dbErrors');
@@ -133,10 +134,16 @@ router.get('/', async (req, res) => {
 /* ---------------- manager only ---------------- */
 
 // Read-only, so a SUPERADMIN may see it (the closure dashboard). Create, edit and delete below stay manager-only.
-router.get('/all', auth, requireRoleFromDb(ROLES.MANAGER, ROLES.SUPERADMIN), async (req, res) => {
+// A branch manager sees only the branches of their own cinema; a head manager and a SUPERADMIN see all.
+router.get('/all', auth, scopedRole(ROLES.MANAGER, ROLES.SUPERADMIN), async (req, res) => {
   try {
     const db = getDb();
-    const rows = await withStatus((cols) => db.prepare(`SELECT ${cols} FROM branches ORDER BY sort_order, branch_id`).all());
+    const only = req.scope.cinemaId;
+    const rows = await withStatus((cols) =>
+      db
+        .prepare(`SELECT ${cols} FROM branches${only === null ? '' : ' WHERE cinema_id = ?'} ORDER BY sort_order, branch_id`)
+        .all(...(only === null ? [] : [only]))
+    );
     res.json({ branches: rows.map(toManager) });
   } catch (e) {
     if (isMissingTable(e)) return res.status(503).json(NOT_SET_UP);
@@ -144,7 +151,7 @@ router.get('/all', auth, requireRoleFromDb(ROLES.MANAGER, ROLES.SUPERADMIN), asy
   }
 });
 
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   try {
     const { error, status, value: v } = await validate(db, req.body);
@@ -164,7 +171,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Branch not found' });
   const db = getDb();
@@ -189,7 +196,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Branch not found' });
   const db = getDb();

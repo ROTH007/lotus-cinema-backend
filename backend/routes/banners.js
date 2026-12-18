@@ -5,7 +5,8 @@
 // movies so the homepage never shows an empty banner.
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 
 const router = asyncRouter(express.Router());
@@ -44,7 +45,7 @@ router.get('/', async (req, res) => {
   res.json({ custom: false, movies: fallback.slice(0, FALLBACK_COUNT).map(toBanner) });
 });
 
-router.put('/', auth, managerOnly, async (req, res) => {
+router.put('/', auth, ...headManagerOnly, async (req, res) => {
   const ids = req.body?.movieIds;
   if (!Array.isArray(ids) || ids.some((x) => !Number.isInteger(x) || x <= 0))
     return res.status(400).json({ error: 'movieIds must be an array of movie ids' });

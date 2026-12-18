@@ -11,6 +11,7 @@ const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
 const { requireRoleFromDb } = require('../utils/roleFromDb');
+const { managerScope, inScope, OUT_OF_SCOPE } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { isMissingTable, isMissingColumn, isUniqueViolation } = require('../utils/dbErrors');
 
@@ -55,7 +56,7 @@ const toView = (r) => ({
 });
 
 // POST /api/branches/:id/closure-requests   (manager submits)
-router.post('/branches/:id/closure-requests', auth, requireRoleFromDb(ROLES.MANAGER), async (req, res) => {
+router.post('/branches/:id/closure-requests', auth, managerScope, async (req, res) => {
   const branchId = toId(req.params.id);
   const action = req.body?.action;
   const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
@@ -68,7 +69,9 @@ router.post('/branches/:id/closure-requests', auth, requireRoleFromDb(ROLES.MANA
 
   const db = getDb();
   try {
-    const branch = await db.prepare('SELECT branch_id, status FROM branches WHERE branch_id = ?').get(branchId);
+    const branch = await db.prepare('SELECT branch_id, status, cinema_id FROM branches WHERE branch_id = ?').get(branchId);
+    // A branch manager may only ask for their own cinema's branch; an unknown id answers the same, so ids reveal nothing.
+    if (req.scope.cinemaId !== null && (!branch || !inScope(req, branch.cinema_id))) return res.status(403).json(OUT_OF_SCOPE);
     if (!branch) return res.status(404).json({ error: 'Branch not found' });
     if (branch.status !== ACTIONS[action].from)
       return res.status(409).json({ error: 'The branch is not in the right state for this request.', code: 'BRANCH_STATE' });

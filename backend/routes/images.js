@@ -7,7 +7,8 @@
 // Oracle use sql/site_images.*.sql, run by hand (503 until then).
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const {
   readImageBody, checkImage, saveImage, readImage, sendImage, imageTooLarge, isMissingTable,
@@ -19,8 +20,8 @@ const NOT_SET_UP = {
   error: 'Image storage is not set up on this database yet. Run sql/site_images.postgres.sql or sql/site_images.oracle.sql first.',
 };
 
-// auth + managerOnly run BEFORE the body is read.
-router.post('/', auth, managerOnly, readImageBody, async (req, res) => {
+// auth + headManagerOnly run BEFORE the body is read.
+router.post('/', auth, ...headManagerOnly, readImageBody, async (req, res) => {
   const buf = req.body;
   const chk = checkImage(buf);
   if (chk.error) return res.status(chk.status).json({ error: chk.error });

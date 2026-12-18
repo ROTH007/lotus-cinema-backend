@@ -24,7 +24,7 @@ const OTHER = K.newToken(); // cinema 2
 function testDb() {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = OFF');
-  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT);
+  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER);
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE halls (hall_id INTEGER PRIMARY KEY, cinema_id INTEGER, hall_name TEXT);
     CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, poster_url TEXT, runtime TEXT);
@@ -37,7 +37,8 @@ function testDb() {
     CREATE TABLE branches (branch_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, address TEXT, address_km TEXT, map_url TEXT,
       cinema_id INTEGER, is_active INTEGER, sort_order INTEGER);
     ${tables('INTEGER PRIMARY KEY AUTOINCREMENT')}
-    INSERT INTO users VALUES (1, 'boss', 'MANAGER'), (2, 'cust', 'CUSTOMER');
+    INSERT INTO users (user_id, username, role, cinema_id) VALUES (1, 'boss', 'MANAGER', NULL), (2, 'cust', 'CUSTOMER', NULL),
+      (4, 'branch1', 'MANAGER', 1), (5, 'branch2', 'MANAGER', 2), (6, 'staff', 'TICKET_STAFF', NULL);
     INSERT INTO cinemas VALUES (1, 'One'), (2, 'Two');
     INSERT INTO halls VALUES (1, 1, 'A'), (2, 2, 'B');
     INSERT INTO movies VALUES (1, 'M', 'M', NULL, '2h');
@@ -63,6 +64,7 @@ function testDb() {
   device.run(1, 'front', 'ACTIVE', 1, KEY.publicKey);
   device.run(2, 'waiting', 'NEEDS_BRANCH', null, KEY.publicKey);
   device.run(3, 'gone', 'REVOKED', 1, KEY.publicKey);
+  device.run(4, 'other', 'ACTIVE', 2, KEY.publicKey);
   return {
     raw,
     prepare: (sql) => raw.prepare(sql),
@@ -99,7 +101,7 @@ async function setup(t) {
   };
   const as = (userId, role) => (method, path, body) =>
     send(method, path, { Authorization: `Bearer ${sign({ user_id: userId, username: 'u', role })}` }, body);
-  return { send, kiosk, manager: as(1, 'MANAGER'), customer: as(2, 'CUSTOMER') };
+  return { send, kiosk, manager: as(1, 'MANAGER'), customer: as(2, 'CUSTOMER'), branch1: as(4, 'MANAGER'), branch2: as(5, 'MANAGER'), staffUser: as(6, 'TICKET_STAFF') };
 }
 
 const row = (sql) => db.raw.prepare(sql).get();
@@ -151,6 +153,53 @@ test('temporarily closed branch: a ticket already sold still verifies and prints
   assert.strictEqual(r.status, 200, JSON.stringify(r.body));
 });
 
+test('branch manager: sees and acts on their own cinema\'s kiosks only; another cinema, an unassigned or unknown kiosk is 403', async (t) => {
+  const s = await setup(t);
+  const list = await s.branch1('GET', '/api/manager/kiosks');
+  assert.deepStrictEqual(list.body.map((d) => d.label), ['front', 'gone']); // not 'waiting' (no cinema) and not 'other'
+  assert.deepStrictEqual((await s.branch2('GET', '/api/manager/kiosks')).body.map((d) => d.label), ['other']);
+  assert.strictEqual((await s.manager('GET', '/api/manager/kiosks')).body.length, 4); // head manager unchanged
+  for (const id of [4, 2, 99]) {
+    for (const op of ['setup-code', 'lock', 'unlock', 'revoke'])
+      assert.strictEqual((await s.branch1('POST', `/api/manager/kiosks/${id}/${op}`, { reason: 'x', lockedUntil: '2031-01-01T00:00:00Z' })).status, 403, `${op} ${id}`);
+    assert.strictEqual((await s.branch1('POST', `/api/manager/kiosks/${id}/cinema`, { cinemaId: 1 })).status, 403, `cinema ${id}`);
+  }
+  assert.strictEqual((await s.branch1('POST', '/api/manager/kiosks/1/cinema', { cinemaId: 2 })).status, 403); // cannot hand their own kiosk away
+  assert.deepStrictEqual([device(1).cinema_id, device(4).cinema_id, device(4).status, device(2).status], [1, 2, 'ACTIVE', 'NEEDS_BRANCH']);
+  assert.strictEqual((await s.branch1('POST', '/api/manager/kiosks/1/lock', { reason: 'tampered', lockedUntil: '2031-01-01T00:00:00Z' })).status, 200);
+  assert.strictEqual((await s.branch1('POST', '/api/manager/kiosks/1/unlock')).status, 200);
+});
+
+test('branch manager: registers kiosks only for their own cinema, and cannot create staff accounts', async (t) => {
+  const s = await setup(t);
+  assert.strictEqual((await s.branch1('POST', '/api/manager/kiosks', { label: 'x1', cinemaId: 2 })).status, 403);
+  assert.strictEqual((await s.branch1('POST', '/api/manager/kiosks', { label: 'x2', cinemaId: 1 })).status, 200);
+  const staff = { username: 'newstaff', email: 'n@x', password: 'longenough1' };
+  assert.strictEqual((await s.branch1('POST', '/api/manager/staff', staff)).status, 403);
+});
+
+test('branch manager: the print problems and fallback list are their own cinema\'s; another cinema\'s ticket cannot be acted on', async (t) => {
+  const s = await setup(t);
+  db.raw.exec("UPDATE kiosk_tickets SET print_status = 'UNCERTAIN', fallback_used = 1");
+  const refs = async (who) => (await who('GET', '/api/staff/kiosk/tickets')).body.map((x) => x.booking_ref).sort();
+  assert.deepStrictEqual(await refs(s.branch1), ['REF1']);
+  assert.deepStrictEqual(await refs(s.branch2), ['REF2']);
+  assert.deepStrictEqual(await refs(s.manager), ['REF1', 'REF2']);
+  assert.deepStrictEqual(await refs(s.staffUser), ['REF1', 'REF2']); // TICKET_STAFF is not tied to a cinema
+  assert.strictEqual((await s.branch1('GET', '/api/manager/kiosk/fallback-runtime')).body.length, 1);
+  assert.strictEqual((await s.manager('GET', '/api/manager/kiosk/fallback-runtime')).body.length, 2);
+  const flag = (who, id) => who('POST', `/api/staff/kiosk/tickets/${id}/flag-investigation`, { reason: 'looks wrong to me', physicalCheck: true });
+  assert.strictEqual((await flag(s.branch1, 2)).status, 403);
+  assert.strictEqual((await flag(s.branch1, 99)).status, 403);
+  assert.strictEqual(printStatus(2), 'UNCERTAIN');
+  assert.strictEqual((await flag(s.branch1, 1)).status, 200);
+});
+
+test('branch manager: the kiosk scan path is unchanged (a ticket from the device\'s own cinema still verifies)', async (t) => {
+  const s = await setup(t);
+  assert.strictEqual((await verify(s, TICKET)).body.result, 'VALID');
+});
+
 test('binding: the same ticket cannot be printed twice', async (t) => {
   const s = await setup(t);
   assert.strictEqual((await start(s, TICKET)).status, 200);
@@ -194,7 +243,7 @@ test('forged requests are limited by IP and logged, and never lock out the real 
 
 test('manager routes: refused without a login, for a customer, and for a token that only claims MANAGER', async (t) => {
   const s = await setup(t);
-  db.raw.exec("INSERT INTO users VALUES (3, 'demoted', 'CUSTOMER')");
+  db.raw.exec("INSERT INTO users (user_id, username, role) VALUES (3, 'demoted', 'CUSTOMER')");
   const routes = [['GET', ''], ['POST', ''], ['POST', '/1/setup-code'], ['POST', '/1/cinema'], ['POST', '/1/lock'], ['POST', '/1/unlock'], ['POST', '/1/revoke']];
   for (const [method, path] of routes) {
     const url = `/api/manager/kiosks${path}`;
@@ -214,7 +263,7 @@ test('manager: register needs a cinema; list shows the branch and no secrets', a
   assert.strictEqual((await s.manager('POST', '/api/manager/kiosks', { label: 'new', cinemaId: 2 })).status, 200);
   const list = await s.manager('GET', '/api/manager/kiosks');
   assert.deepStrictEqual(list.body.map((d) => [d.label, d.cinema_id, d.status, d.branch?.name ?? null]),
-    [['front', 1, 'ACTIVE', 'B1'], ['waiting', null, 'NEEDS_BRANCH', null], ['gone', 1, 'REVOKED', 'B1'], ['new', 2, 'PENDING', 'B2']]);
+    [['front', 1, 'ACTIVE', 'B1'], ['waiting', null, 'NEEDS_BRANCH', null], ['gone', 1, 'REVOKED', 'B1'], ['other', 2, 'ACTIVE', 'B2'], ['new', 2, 'PENDING', 'B2']]);
   assert.ok(!/public_key|setup_code|BEGIN/.test(JSON.stringify(list.body)));
 });
 

@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
@@ -33,7 +34,7 @@ router.get('/', async (req, res) => {
 /* ---------------- Manager ---------------- */
 
 // POST /api/concessions
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, ...headManagerOnly, async (req, res) => {
   const b = req.body || {};
   if (!b.name || !b.category || b.price == null)
     return res.status(400).json({ error: 'name, category and price are required' });
@@ -57,7 +58,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
 });
 
 // PUT /api/concessions/:id
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, ...headManagerOnly, async (req, res) => {
   const b = req.body || {};
   const db = getDb();
   await db
@@ -80,7 +81,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
 });
 
 // DELETE /api/concessions/:id  -> mark unavailable (keeps order history intact)
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   await db.prepare('UPDATE concessions SET available=0 WHERE item_id=?').run(req.params.id);
   res.json({ ok: true });

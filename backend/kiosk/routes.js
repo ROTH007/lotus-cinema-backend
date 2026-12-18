@@ -9,6 +9,7 @@ const { rateLimit } = require('../utils/rateLimit');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { matches } = require('../utils/bookingHolds');
 const { branchesByCinema } = require('../utils/showtimeBranch');
+const { managerScope, scopedRole, inScope } = require('../utils/managerScope');
 const bakong = require('../bakong');
 const K = require('./crypto');
 const { sandbox, insertVerification: addVerification } = require('./verification');
@@ -411,7 +412,13 @@ router.post(
 
 /* ---------------- manager ---------------- */
 
-const manager = [auth, role('MANAGER')];
+// Role and cinema come from the users table (utils/managerScope.js). A branch manager (req.scope.cinemaId set)
+// reaches only the devices of their own cinema; a head manager reaches all of them.
+const manager = [auth, managerScope];
+const OTHER_CINEMA = ['FORBIDDEN', 'This belongs to another cinema.'];
+// For a branch manager an unknown device and another cinema's device answer the same, so ids reveal nothing.
+const deviceDenied = (req, device) => req.scope.cinemaId !== null && (!device || !inScope(req, device.cinema_id));
+const headOnly = (req, res) => req.scope.cinemaId === null || (fail(res, 403, 'HEAD_MANAGER_ONLY', 'Head manager access only.'), false);
 
 const cinemaExists = async (db, id) => Number.isInteger(id) && id > 0 && !!(await db.prepare('SELECT cinema_id FROM cinemas WHERE cinema_id = ?').get(id));
 const findDevice = (db, id) => db.prepare('SELECT * FROM kiosk_devices WHERE device_id = ?').get(Number(id) || 0);
@@ -424,6 +431,7 @@ router.post('/api/manager/kiosks', ...manager, async (req, res) => {
   const db = getDb();
   const cinemaId = Number(req.body?.cinemaId);
   if (!(await cinemaExists(db, cinemaId))) return fail(res, 400, 'BAD_CINEMA', 'Choose a cinema');
+  if (!inScope(req, cinemaId)) return fail(res, 403, ...OTHER_CINEMA);
   if (await db.prepare('SELECT device_id FROM kiosk_devices WHERE label = ?').get(label)) return fail(res, 409, 'LABEL_TAKEN', 'That label is already used');
   const { setupCode, expiresAt } = newCode();
   const info = await db
@@ -441,9 +449,10 @@ router.get('/api/manager/kiosks', ...manager, async (req, res) => {
       `SELECT d.device_id, d.label, d.location, d.status, d.cinema_id, c.name AS cinema, d.last_seen_at, d.locked_until,
               d.failed_count, d.last_failed_at, d.agent_version
        FROM kiosk_devices d LEFT JOIN cinemas c ON c.cinema_id = d.cinema_id
+       WHERE 1 = 1${req.scope.cinemaId === null ? '' : ' AND d.cinema_id = ?'}
        ORDER BY d.device_id`
     )
-    .all();
+    .all(...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]));
   const branches = await branchesByCinema(db);
   res.json(rows.map((d) => ({ ...d, locked: locked(d), branch: branches.get(Number(d.cinema_id)) || null })));
 });
@@ -452,6 +461,7 @@ router.get('/api/manager/kiosks', ...manager, async (req, res) => {
 router.post('/api/manager/kiosks/:id/setup-code', ...manager, async (req, res) => {
   const db = getDb();
   const device = await findDevice(db, req.params.id);
+  if (deviceDenied(req, device)) return fail(res, 403, ...OTHER_CINEMA);
   if (!device) return fail(res, 404, 'NOT_FOUND', 'Device not found');
   if (device.status === 'REVOKED') return fail(res, 409, 'DEVICE_REVOKED', 'This kiosk was revoked');
   if (!device.cinema_id) return fail(res, 409, 'DEVICE_NEEDS_BRANCH', 'Assign a cinema first');
@@ -469,6 +479,8 @@ router.post('/api/manager/kiosks/:id/cinema', ...manager, async (req, res) => {
   const cinemaId = Number(req.body?.cinemaId);
   if (!(await cinemaExists(db, cinemaId))) return fail(res, 400, 'BAD_CINEMA', 'Choose a cinema');
   const device = await findDevice(db, req.params.id);
+  // Both the device and the target cinema must be the manager's own: a branch manager cannot move a kiosk away or in.
+  if (deviceDenied(req, device) || !inScope(req, cinemaId)) return fail(res, 403, ...OTHER_CINEMA);
   if (!device) return fail(res, 404, 'NOT_FOUND', 'Device not found');
   const r = await db
     .prepare(
@@ -492,6 +504,7 @@ router.post('/api/manager/kiosks/:id/lock', ...manager, async (req, res) => {
   if (!(lockedUntil > nowIso())) return fail(res, 400, 'BAD_LOCK_TIME', 'lockedUntil must be a future time with a time zone');
   const db = getDb();
   const device = await findDevice(db, req.params.id);
+  if (deviceDenied(req, device)) return fail(res, 403, ...OTHER_CINEMA);
   if (!device) return fail(res, 404, 'NOT_FOUND', 'Device not found');
   if (device.status === 'REVOKED') return fail(res, 409, 'DEVICE_REVOKED', 'This kiosk was revoked');
   const r = await db
@@ -510,6 +523,7 @@ router.post('/api/manager/kiosks/:id/lock', ...manager, async (req, res) => {
 
 router.post('/api/manager/kiosks/:id/unlock',...manager, async (req, res) => {
   const db = getDb();
+  if (req.scope.cinemaId !== null && deviceDenied(req, await findDevice(db, req.params.id))) return fail(res, 403, ...OTHER_CINEMA);
   const r = await db
     .prepare('UPDATE kiosk_devices SET locked_until = NULL, failed_count = 0, lock_count = 0 WHERE device_id = ?')
     .run(Number(req.params.id) || 0);
@@ -520,6 +534,7 @@ router.post('/api/manager/kiosks/:id/unlock',...manager, async (req, res) => {
 
 router.post('/api/manager/kiosks/:id/revoke', ...manager, async (req, res) => {
   const db = getDb();
+  if (req.scope.cinemaId !== null && deviceDenied(req, await findDevice(db, req.params.id))) return fail(res, 403, ...OTHER_CINEMA);
   const r = await db
     .prepare("UPDATE kiosk_devices SET status = 'REVOKED', revoked_at = ?, revoked_by = ?, revoke_reason = ? WHERE device_id = ?")
     .run(nowIso(), req.user.id, String(req.body?.reason || ''), req.params.id);
@@ -529,6 +544,7 @@ router.post('/api/manager/kiosks/:id/revoke', ...manager, async (req, res) => {
 });
 
 router.post('/api/manager/staff', ...manager, async (req, res) => {
+  if (!headOnly(req, res)) return; // staff accounts are not tied to one cinema, so only the head manager creates them
   const { username, email, password, fullName } = req.body || {};
   if (!username || !email || String(password || '').length < 8)
     return fail(res, 400, 'BAD_REQUEST', 'Username, email and a password of 8+ characters are required');
@@ -549,16 +565,18 @@ router.get('/api/manager/kiosk/fallback-runtime', ...manager, async (req, res) =
         `SELECT k.kiosk_ticket_id, m.title, m.runtime, st.show_date, st.start_time FROM kiosk_tickets k
          JOIN bookings b ON b.booking_id = k.booking_id
          JOIN showtimes st ON st.showtime_id = b.showtime_id
+         ${req.scope.cinemaId === null ? '' : 'JOIN halls h ON h.hall_id = st.hall_id AND h.cinema_id = ?'}
          JOIN movies m ON m.movie_id = st.movie_id
          WHERE k.fallback_used = 1 ORDER BY k.kiosk_ticket_id DESC`
       )
-      .all()
+      .all(...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]))
   );
 });
 
 /* ---------------- staff (TICKET_STAFF or MANAGER): print state only ---------------- */
 
-const staff = [auth, role('TICKET_STAFF', 'MANAGER')];
+// A branch manager sees and acts on their own cinema's print problems only; TICKET_STAFF is not tied to a cinema.
+const staff = [auth, scopedRole('TICKET_STAFF', 'MANAGER')];
 
 router.get('/api/staff/kiosk/tickets', ...staff, async (req, res) => {
   const db = getDb();
@@ -568,9 +586,10 @@ router.get('/api/staff/kiosk/tickets', ...staff, async (req, res) => {
       .prepare(
         `SELECT k.kiosk_ticket_id, b.booking_ref, k.print_status, k.print_attempts, k.print_started_at FROM kiosk_tickets k
          JOIN bookings b ON b.booking_id = k.booking_id
+         ${req.scope.cinemaId === null ? '' : 'JOIN showtimes st ON st.showtime_id = b.showtime_id JOIN halls h ON h.hall_id = st.hall_id AND h.cinema_id = ?'}
          WHERE k.print_status IN ('UNCERTAIN','FAILED_NEEDS_STAFF','REVIEW_REQUIRED') ORDER BY k.kiosk_ticket_id DESC`
       )
-      .all()
+      .all(...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]))
   );
 });
 
@@ -585,6 +604,10 @@ router.post('/api/staff/kiosk/tickets/:id/:op(retry|mark-printed|flag-investigat
   const db = getDb();
   await sweep(db);
   const kt = await db.prepare('SELECT * FROM kiosk_tickets WHERE kiosk_ticket_id = ?').get(req.params.id);
+  if (req.scope.cinemaId !== null) {
+    const own = kt && (await loadBooking(db, kt.booking_id));
+    if (!own || !inScope(req, own.cinema_id)) return fail(res, 403, ...OTHER_CINEMA);
+  }
   if (!kt) return fail(res, 404, 'NOT_FOUND', 'Ticket not found');
   const to = state.next(kt.print_status, event);
   if (!to) return fail(res, 409, 'STATE_CONFLICT', 'Not allowed in this state');

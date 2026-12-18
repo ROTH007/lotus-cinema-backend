@@ -20,7 +20,8 @@
 // public route answers "no popup" and the manager routes say "not set up".
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const {
   readImageBody, checkImage, saveImage, readImage, deleteImage, sendImage, imageTooLarge, isMissingTable,
@@ -145,7 +146,7 @@ router.get('/image/:id', async (req, res) => {
 
 /* ---------------- manager only ---------------- */
 
-router.get('/', auth, managerOnly, async (req, res) => {
+router.get('/', auth, ...headManagerOnly, async (req, res) => {
   try {
     const rows = await getDb()
       .prepare(`SELECT ${COLUMNS} FROM promo_popups ORDER BY sort_order, popup_id DESC`)
@@ -157,9 +158,9 @@ router.get('/', auth, managerOnly, async (req, res) => {
   }
 });
 
-// auth + managerOnly run BEFORE the body is read, so a non-manager's
+// auth + headManagerOnly run BEFORE the body is read, so a non-manager's
 // upload is refused without being parsed.
-router.post('/image', auth, managerOnly, readImageBody, async (req, res) => {
+router.post('/image', auth, ...headManagerOnly, readImageBody, async (req, res) => {
     const buf = req.body;
     const chk = checkImage(buf);
     if (chk.error) return res.status(chk.status).json({ error: chk.error });
@@ -172,7 +173,7 @@ router.post('/image', auth, managerOnly, readImageBody, async (req, res) => {
     }
 });
 
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, ...headManagerOnly, async (req, res) => {
   const { error, value: v } = validate(req.body);
   if (error) return res.status(400).json({ error });
   const db = getDb();
@@ -191,7 +192,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Popup not found' });
   const { error, value: v } = validate(req.body);
@@ -215,7 +216,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Popup not found' });
   const db = getDb();

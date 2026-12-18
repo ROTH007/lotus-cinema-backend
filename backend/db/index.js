@@ -231,6 +231,7 @@ async function ensureGoogleAuthSqlite(h) {
   const now = raw.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
   if (!now.includes('google_id')) raw.exec('ALTER TABLE users ADD COLUMN google_id TEXT');
   if (!now.includes('picture_url')) raw.exec('ALTER TABLE users ADD COLUMN picture_url TEXT');
+  if (!now.includes('cinema_id')) raw.exec('ALTER TABLE users ADD COLUMN cinema_id INTEGER REFERENCES cinemas(cinema_id)');
   raw.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_id ON users(google_id)');
 }
 
@@ -417,7 +418,8 @@ function createSchema() {
     phone TEXT,
     created_at TEXT DEFAULT (datetime('now')),
     google_id TEXT UNIQUE,
-    picture_url TEXT
+    picture_url TEXT,
+    cinema_id INTEGER REFERENCES cinemas(cinema_id)
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -593,7 +595,8 @@ async function createSchemaPg(handle) {
     phone TEXT,
     created_at TEXT DEFAULT ${NOW},
     google_id TEXT UNIQUE,
-    picture_url TEXT
+    picture_url TEXT,
+    cinema_id INTEGER REFERENCES cinemas(cinema_id)
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id SERIAL PRIMARY KEY,

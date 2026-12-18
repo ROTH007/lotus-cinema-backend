@@ -13,7 +13,8 @@
 // or still in use, 503 the coupon date columns are missing (run sql/coupons_dates.*.sql).
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { checkCoupon, todayPhnomPenh } = require('../utils/pricing');
 const { rateLimit } = require('../utils/rateLimit');
@@ -70,7 +71,7 @@ async function countBy(db, table) {
   }
 }
 
-router.get('/', auth, managerOnly, async (req, res) => {
+router.get('/', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   const rows = await db.prepare('SELECT * FROM coupons ORDER BY coupon_id').all();
   const [bookings, offers] = await Promise.all([countBy(db, 'bookings'), countBy(db, 'offers')]);
@@ -82,7 +83,7 @@ router.get('/', auth, managerOnly, async (req, res) => {
   });
 });
 
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, ...headManagerOnly, async (req, res) => {
   const { error, value: v } = validate(req.body);
   if (error) return res.status(400).json({ error });
   const db = getDb();
@@ -101,7 +102,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Coupon not found' });
   const { error, value: v } = validate(req.body);
@@ -124,7 +125,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Coupon not found' });
   const db = getDb();

@@ -20,7 +20,8 @@
 // run by hand. Until then the public route answers [] and manager routes 503.
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { todayPhnomPenh } = require('../utils/pricing');
 const { optText, reqText, imageRef, dateRange, sortOrder, flag, collect } = require('../utils/validate');
@@ -166,7 +167,7 @@ router.get('/', async (req, res) => {
 
 /* ---------------- manager only ---------------- */
 
-router.get('/all', auth, managerOnly, async (req, res) => {
+router.get('/all', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   const today = todayPhnomPenh();
   try {
@@ -179,7 +180,7 @@ router.get('/all', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   try {
     const { error, status, value: v } = await validate(db, req.body);
@@ -201,7 +202,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Offer not found' });
   const db = getDb();
@@ -227,7 +228,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
   }
 });
 
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, ...headManagerOnly, async (req, res) => {
   const id = Number(req.params.id);
   if (!Number.isInteger(id) || id <= 0) return res.status(404).json({ error: 'Offer not found' });
   const db = getDb();

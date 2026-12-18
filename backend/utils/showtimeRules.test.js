@@ -26,7 +26,7 @@ function testDb({ withBranches = true } = {}) {
   raw.exec(`CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, tagline TEXT, overview TEXT,
       release_year INTEGER, release_date TEXT, runtime TEXT, rating REAL, language TEXT, production TEXT,
       base_price REAL, poster_url TEXT, banner_url TEXT, trailer_url TEXT, status TEXT);
-    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT);
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER);
     CREATE TABLE genres (genre_id INTEGER PRIMARY KEY, genre_name TEXT, genre_name_km TEXT);
     CREATE TABLE movie_genres (movie_id INTEGER, genre_id INTEGER);
     CREATE TABLE reviews (user_id INTEGER, movie_id INTEGER, stars INTEGER, review_text TEXT, created_at TEXT);
@@ -42,7 +42,7 @@ function testDb({ withBranches = true } = {}) {
     CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY, booking_id INTEGER, booking_seat_id INTEGER, qr_code TEXT);
     CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, booking_id INTEGER, method TEXT, txn_ref TEXT, amount REAL,
       khqr_string TEXT, payment_status TEXT, expires_at TEXT);
-    INSERT INTO users VALUES (1, 'u', 'CUSTOMER');
+    INSERT INTO users (user_id, username, role) VALUES (1, 'u', 'CUSTOMER'), (2, 'm', 'MANAGER');
     INSERT INTO movies (movie_id, title, runtime, status) VALUES (1, 'M', '2h', 'NOW_SHOWING'), (2, 'Closed only', '2h', 'NOW_SHOWING');
     INSERT INTO cities VALUES (1, 'PP');
     INSERT INTO cinemas VALUES (1, 1, 'One'), (2, 1, 'Two'), (3, 1, 'Three');
@@ -86,7 +86,7 @@ async function call(t, path, body, options = {}) {
   const role = path.startsWith('/showtimes') ? 'MANAGER' : 'CUSTOMER';
   const res = await fetch(`http://127.0.0.1:${server.address().port}${path}`, {
     method: options.method || (body ? 'POST' : 'GET'),
-    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sign({ user_id: 1, username: 'u', role })}` },
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${sign({ user_id: role === 'MANAGER' ? 2 : 1, username: 'u', role })}` },
     body: body && JSON.stringify(body),
   });
   return { status: res.status, body: await res.json() };

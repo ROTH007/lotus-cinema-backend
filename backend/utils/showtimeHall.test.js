@@ -19,6 +19,8 @@ function testDb() {
   const raw = new Database(':memory:');
   raw.exec(`CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, runtime TEXT);
     CREATE TABLE showtimes (showtime_id INTEGER PRIMARY KEY, movie_id INTEGER, hall_id INTEGER, show_date TEXT, start_time TEXT);
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT, cinema_id INTEGER);
+    INSERT INTO users (user_id, role) VALUES (1, 'MANAGER');
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE halls (hall_id INTEGER PRIMARY KEY, cinema_id INTEGER, hall_name TEXT, hall_type TEXT, floor INTEGER, capacity INTEGER);
     CREATE TABLE branches (branch_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, address TEXT, address_km TEXT, phone TEXT,

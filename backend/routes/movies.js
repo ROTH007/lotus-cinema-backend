@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { headManagerOnly } = require('../utils/managerScope');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const { hasStarted } = require('../utils/showtimeStart');
@@ -146,7 +147,7 @@ router.post('/:id/reviews', auth, async (req, res) => {
 /* ---------------- Manager CRUD ---------------- */
 
 // POST /api/movies  (create)
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   const b = req.body || {};
   if (!b.title) return res.status(400).json({ error: 'Title is required' });
@@ -168,7 +169,7 @@ router.post('/', auth, managerOnly, async (req, res) => {
 });
 
 // PUT /api/movies/:id  (update)
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   const b = req.body || {};
   await db
@@ -188,7 +189,7 @@ router.put('/:id', auth, managerOnly, async (req, res) => {
 });
 
 // DELETE /api/movies/:id  (archive)
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, ...headManagerOnly, async (req, res) => {
   const db = getDb();
   await db
 .prepare("UPDATE movies SET status='ARCHIVED' WHERE movie_id=?").run(req.params.id);

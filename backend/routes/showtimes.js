@@ -1,6 +1,7 @@
 const express = require('express');
 const { getDb, createShowtime } = require('../db');
-const { auth, managerOnly } = require('../config/auth');
+const { auth } = require('../config/auth');
+const { managerScope, inScope, OUT_OF_SCOPE } = require('../utils/managerScope');
 const { hasStarted } = require('../utils/showtimeStart');
 const { branchesByCinema, closedCinemas, hiddenCinemas, CLOSED_BODY } = require('../utils/showtimeBranch');
 const { showStart, parseRuntime } = require('../kiosk/judge');
@@ -40,15 +41,16 @@ router.get('/:id/seats', async (req, res) => {
 });
 
 // GET /api/showtimes/meta/halls  (for manager showtime form)
-router.get('/meta/halls', auth, managerOnly, async (req, res) => {
+router.get('/meta/halls', auth, managerScope, async (req, res) => {
   const db = getDb();
   const rows = await db
     .prepare(
       `SELECT h.hall_id, h.hall_name, h.hall_type, h.floor, h.capacity, h.cinema_id, c.name AS cinema
        FROM halls h JOIN cinemas c ON c.cinema_id = h.cinema_id
+       WHERE 1 = 1${req.scope.cinemaId === null ? '' : ' AND h.cinema_id = ?'}
        ORDER BY h.floor, c.name, h.hall_name`
     )
-    .all();
+    .all(...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]));
   res.json(rows);
 });
 
@@ -97,7 +99,7 @@ router.get('/by-date/:date', async (req, res) => {
 });
 
 // GET /api/showtimes/calendar/:from/:to  -> showtimes grouped for the manager calendar
-router.get('/calendar/:from/:to', auth, managerOnly, async (req, res) => {
+router.get('/calendar/:from/:to', auth, managerScope, async (req, res) => {
   const db = getDb();
   const rows = await db
     .prepare(
@@ -109,15 +111,15 @@ router.get('/calendar/:from/:to', auth, managerOnly, async (req, res) => {
        FROM showtimes st
        JOIN movies m ON m.movie_id = st.movie_id
        JOIN halls  h ON h.hall_id  = st.hall_id
-       WHERE st.show_date >= ? AND st.show_date <= ?
+       WHERE st.show_date >= ? AND st.show_date <= ?${req.scope.cinemaId === null ? '' : ' AND h.cinema_id = ?'}
        ORDER BY st.show_date, st.start_time`
     )
-    .all(req.params.from, req.params.to);
+    .all(req.params.from, req.params.to, ...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]));
   res.json(rows);
 });
 
 // GET /api/showtimes  -> all showtimes (manager list, newest first)
-router.get('/', auth, managerOnly, async (req, res) => {
+router.get('/', auth, managerScope, async (req, res) => {
   const db = getDb();
   const rows = await db
     .prepare(
@@ -131,15 +133,31 @@ router.get('/', auth, managerOnly, async (req, res) => {
        JOIN movies m ON m.movie_id = st.movie_id
        JOIN halls h ON h.hall_id = st.hall_id
        JOIN cinemas c ON c.cinema_id = h.cinema_id
+       WHERE 1 = 1${req.scope.cinemaId === null ? '' : ' AND h.cinema_id = ?'}
        ORDER BY st.show_date DESC, st.start_time`
     )
-    .all();
+    .all(...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]));
   res.json(rows);
 });
 
+// A branch manager may only touch showtimes and halls of their own cinema. A head manager passes everything.
+async function showtimeOutside(req, db, showtimeId) {
+  if (req.scope.cinemaId === null) return false;
+  const row = await db
+    .prepare('SELECT h.cinema_id FROM showtimes st JOIN halls h ON h.hall_id = st.hall_id WHERE st.showtime_id = ?')
+    .get(showtimeId);
+  return !row || !inScope(req, row.cinema_id); // an unknown id is refused too: it must not reveal other cinemas
+}
+async function hallOutsideScope(req, db, hallId) {
+  if (req.scope.cinemaId === null) return false;
+  const row = await db.prepare('SELECT cinema_id FROM halls WHERE hall_id = ?').get(hallId);
+  return !row || !inScope(req, row.cinema_id);
+}
+
 // DELETE /api/showtimes/:id  -> remove a showtime (only if nothing sold)
-router.delete('/:id', auth, managerOnly, async (req, res) => {
+router.delete('/:id', auth, managerScope, async (req, res) => {
   const db = getDb();
+  if (await showtimeOutside(req, db, req.params.id)) return res.status(403).json(OUT_OF_SCOPE);
   const sold = await db
     .prepare(
       `SELECT COUNT(*) AS n FROM show_seats
@@ -184,9 +202,10 @@ async function overlaps(db, movieId, hallId, date, start, exceptId = 0) {
 // PUT /api/showtimes/:id  -> edit time / price / screen type (not the hall)
 // Only a move (new date or time) is checked, so the price or format of any show can still be fixed.
 // A show that has started, or that anyone holds a booking for, cannot be moved at all.
-router.put('/:id', auth, managerOnly, async (req, res) => {
+router.put('/:id', auth, managerScope, async (req, res) => {
   const { date, time, basePrice, screenType } = req.body || {};
   const db = getDb();
+  if (await showtimeOutside(req, db, req.params.id)) return res.status(403).json(OUT_OF_SCOPE);
   const id = req.params.id;
   const old = await db.prepare('SELECT movie_id, hall_id, show_date, start_time FROM showtimes WHERE showtime_id = ?').get(id);
   if (old && (String(date) !== String(old.show_date) || String(time) !== String(old.start_time))) {
@@ -232,10 +251,11 @@ async function closedReply(db, hallId) {
 }
 
 // POST /api/showtimes  (manager creates a showtime + seat map)
-router.post('/', auth, managerOnly, async (req, res) => {
+router.post('/', auth, managerScope, async (req, res) => {
   const { movieId, hallId, date, time, basePrice, screenType, branchId, cinemaId } = req.body || {};
   if (!movieId || !hallId || !date || !time)
     return res.status(400).json({ error: 'movieId, hallId, date and time are required' });
+  if (await hallOutsideScope(req, getDb(), hallId)) return res.status(403).json(OUT_OF_SCOPE);
   if (await hallOutside(getDb(), hallId, branchId, cinemaId))
     return res.status(400).json({ error: WRONG_HALL });
   const closed = await closedReply(getDb(), hallId);
