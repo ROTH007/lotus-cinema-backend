@@ -1,29 +1,37 @@
-// The public branch of a showtime: showtime -> hall -> cinema -> branches.cinema_id.
-// Only active branches. Two active branches on one cinema: the first in sort order wins.
+// The branch of a showtime: showtime -> hall -> cinema -> branches.cinema_id.
+// An open branch (is_active = 1) is always listed. A branch that is switched off but marked TEMPORARILY_CLOSED
+// or INACTIVE is listed too, so the booking page can say it is closed instead of showing no branch. A plain
+// switched-off branch (is_active = 0, status ACTIVE) stays unlisted. Two branches on one cinema: an open one wins,
+// then the first in sort order.
 const { isMissingTable, isMissingColumn } = require('./dbErrors');
 
 // Map of cinema_id -> branch. Empty while the branches table has not been created (see routes/branches.js).
 async function branchesByCinema(db) {
-  // status needs the sql/branch_status migration; without it every branch reads as ACTIVE.
-  const sql = (cols) =>
-    `SELECT branch_id, name, name_km, address, address_km, map_url, cinema_id${cols} FROM branches
-     WHERE is_active = 1 AND cinema_id IS NOT NULL ORDER BY sort_order, branch_id`;
+  // status needs the sql/branch_status migration; without it every branch reads as ACTIVE and only is_active counts.
+  const sql = (cols, where) =>
+    `SELECT branch_id, name, name_km, address, address_km, map_url, cinema_id, is_active${cols} FROM branches
+     WHERE cinema_id IS NOT NULL AND ${where} ORDER BY sort_order, branch_id`;
   let rows;
   try {
     try {
-      rows = await db.prepare(sql(', status')).all();
+      rows = await db.prepare(sql(', status', "(is_active = 1 OR status <> 'ACTIVE')")).all();
     } catch (e) {
       if (!isMissingColumn(e)) throw e;
-      rows = await db.prepare(sql('')).all();
+      rows = await db.prepare(sql('', 'is_active = 1')).all();
     }
   } catch (e) {
     if (isMissingTable(e)) return new Map();
     throw e;
   }
-  const map = new Map();
+  const isOpen = (r) => Number(r.is_active) === 1 && (r.status || 'ACTIVE') === 'ACTIVE';
+  const chosen = new Map(); // cinema_id -> row
   for (const r of rows) {
-    if (map.has(Number(r.cinema_id))) continue;
-    map.set(Number(r.cinema_id), {
+    const held = chosen.get(Number(r.cinema_id));
+    if (!held || (!isOpen(held) && isOpen(r))) chosen.set(Number(r.cinema_id), r);
+  }
+  const map = new Map();
+  for (const [cinemaId, r] of chosen) {
+    map.set(cinemaId, {
       id: Number(r.branch_id),
       name: r.name,
       nameKm: r.name_km || r.name,
@@ -31,6 +39,7 @@ async function branchesByCinema(db) {
       addressKm: r.address_km || r.address,
       mapUrl: r.map_url || '',
       status: r.status || 'ACTIVE',
+      isActive: Number(r.is_active) === 1,
     });
   }
   return map;

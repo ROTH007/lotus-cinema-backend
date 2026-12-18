@@ -195,6 +195,30 @@ test('temporarily closed: branchesByCinema exposes the status, and ACTIVE when t
   assert.strictEqual((await branchesByCinema(db)).get(1).status, 'ACTIVE');
 });
 
+// The seats route also reads the seat catalogue, which the booking tests above do not need.
+const SEATS = 'CREATE TABLE seats (seat_id INTEGER PRIMARY KEY, seat_row TEXT, seat_col INTEGER, seat_type TEXT);';
+
+test('is_active = 0 and TEMPORARILY_CLOSED: the booking page still gets the branch, marked closed, and booking is refused', async (t) => {
+  const seats = await call(t, '/showtimes/1/seats', undefined, { seed: SEATS + BOTH });
+  const { branch } = seats.body.showtime;
+  assert.deepStrictEqual([seats.status, branch.id, branch.status, branch.isActive], [200, 7, 'TEMPORARILY_CLOSED', false]);
+  is(await book(t, 1, 101, { seed: BOTH }), TEMP);
+  assert.strictEqual(db.raw.prepare('SELECT COUNT(*) AS n FROM bookings').get().n, 0);
+});
+
+test('is_active = 0 and status ACTIVE keeps today\'s behaviour: no branch on the payload, booking refused as inactive', async (t) => {
+  const seed = SEATS + WITH_STATUS + 'UPDATE branches SET is_active = 0 WHERE branch_id = 7;';
+  assert.strictEqual((await call(t, '/showtimes/1/seats', undefined, { seed })).body.showtime.branch, null);
+  is(await book(t, 1, 101, { seed }), [409, 'BRANCH_INACTIVE', 'សាខានេះមិនបើកសម្រាប់កក់ទេ']);
+});
+
+test('two branches on one cinema: the open one is shown, not the switched-off one', async (t) => {
+  const seed = SEATS + WITH_STATUS + "UPDATE branches SET status = 'TEMPORARILY_CLOSED', sort_order = -1 WHERE branch_id = 7;" +
+    "INSERT INTO branches (branch_id, name, address, cinema_id, is_active, sort_order, status) VALUES (20, 'Second', 'x', 1, 1, 5, 'ACTIVE');";
+  const { branch } = (await call(t, '/showtimes/1/seats', undefined, { seed })).body.showtime;
+  assert.deepStrictEqual([branch.id, branch.status], [20, 'ACTIVE']);
+});
+
 test('temporarily closed: an INACTIVE status stops showtime create with its own code', async (t) => {
   const seed = WITH_STATUS + "UPDATE branches SET status = 'INACTIVE' WHERE branch_id = 7;";
   const r = await call(t, '/showtimes', { movieId: 1, hallId: 11, date: DAY, time: '10:00' }, { seed });
