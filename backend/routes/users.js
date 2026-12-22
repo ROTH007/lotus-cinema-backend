@@ -1,10 +1,14 @@
-// Who a branch manager is limited to (users.cinema_id). SUPERADMIN only: this is governance, not operations.
-//   GET /api/users/managers          the MANAGER accounts and the cinema each is limited to (null = head manager)
-//   PUT /api/users/:id/cinema        { cinemaId: <existing cinema id> | null }  limit a MANAGER to a cinema, or clear it
+// Who a branch manager is limited to (users.cinema_id), and staff accounts. SUPERADMIN only: this is governance.
+//   GET    /api/users/managers         the MANAGER accounts and the cinema each is limited to (null = head manager)
+//   PUT    /api/users/:id/cinema       { cinemaId: <existing cinema id> | null }  limit a MANAGER to a cinema, or clear it
+//   GET    /api/users/staff            MANAGER, TICKET_STAFF and SUPERADMIN accounts
+//   POST   /api/users                  create a MANAGER or TICKET_STAFF account (never a SUPERADMIN)
+//   PUT    /api/users/:id/role         { role, cinemaId? } move a non-SUPERADMIN account to MANAGER, TICKET_STAFF or CUSTOMER
 //
-// Only a MANAGER can be given a cinema, and only an existing cinema (or null) can be set. The role is read from the
-// database on every request (requireRoleFromDb). Until sql/users_cinema_scope.postgres.sql is run, both answer 503.
+// The role is read from the database on every request (requireRoleFromDb). A SUPERADMIN cannot create or grant
+// SUPERADMIN here, cannot change a SUPERADMIN account, and cannot change their own role.
 const express = require('express');
+const bcrypt = require('bcryptjs');
 const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
@@ -15,20 +19,49 @@ const { isMissingColumn } = require('../utils/dbErrors');
 const router = asyncRouter(express.Router());
 const NOT_SET_UP = { error: 'Branch managers are not set up on this database yet. Run the users cinema SQL first.' };
 const gate = [auth, requireRoleFromDb(ROLES.SUPERADMIN)];
+const CREATABLE = [ROLES.MANAGER, ROLES.TICKET_STAFF];
+const ASSIGNABLE = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.CUSTOMER];
+
+const cinemaOrNull = (v) => (v === null || v === undefined ? null : Number(v));
+const validCinemaId = (v) => Number.isInteger(v) && v > 0;
+
+// A MANAGER may be head (null) or limited to an existing cinema. Ticket staff are not bound to a cinema yet.
+async function cinemaFor(db, role, raw) {
+  const cinemaId = cinemaOrNull(raw);
+  if (role !== ROLES.MANAGER) return { cinemaId: null, error: cinemaId === null ? null : 'Only a MANAGER can be limited to a cinema.' };
+  if (cinemaId === null) return { cinemaId: null };
+  if (!validCinemaId(cinemaId)) return { error: 'cinemaId must be a cinema id, or null for a head manager' };
+  if (!(await db.prepare('SELECT cinema_id FROM cinemas WHERE cinema_id = ?').get(cinemaId))) return { error: 'Cinema not found' };
+  return { cinemaId };
+}
+
+const toUser = (r) => ({
+  id: Number(r.user_id),
+  username: r.username,
+  email: r.email || '',
+  role: r.role,
+  fullName: r.full_name || '',
+  cinemaId: r.cinema_id == null ? null : Number(r.cinema_id),
+});
 
 router.get('/managers', ...gate, async (req, res) => {
   try {
     const rows = await getDb()
       .prepare('SELECT user_id, username, full_name, cinema_id FROM users WHERE role = ? ORDER BY user_id')
       .all(ROLES.MANAGER);
-    res.json({
-      managers: rows.map((r) => ({
-        id: Number(r.user_id),
-        username: r.username,
-        fullName: r.full_name || '',
-        cinemaId: r.cinema_id == null ? null : Number(r.cinema_id),
-      })),
-    });
+    res.json({ managers: rows.map(toUser) });
+  } catch (e) {
+    if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
+    throw e;
+  }
+});
+
+router.get('/staff', ...gate, async (req, res) => {
+  try {
+    const rows = await getDb()
+      .prepare('SELECT user_id, username, email, role, full_name, cinema_id FROM users WHERE role IN (?,?,?) ORDER BY user_id')
+      .all(ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.SUPERADMIN);
+    res.json({ users: rows.map(toUser) });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
     throw e;
@@ -39,8 +72,8 @@ router.put('/:id/cinema', ...gate, async (req, res) => {
   const userId = Number(req.params.id);
   if (!Number.isInteger(userId) || userId <= 0) return res.status(400).json({ error: 'Invalid user id' });
   const raw = req.body?.cinemaId;
-  const cinemaId = raw === null ? null : Number(raw);
-  if (cinemaId !== null && (!Number.isInteger(cinemaId) || cinemaId <= 0))
+  const cinemaId = raw === null ? null : Number(raw); // a missing cinemaId is an error here, not a clear
+  if (cinemaId !== null && !validCinemaId(cinemaId))
     return res.status(400).json({ error: 'cinemaId must be a cinema id, or null to make a head manager' });
 
   const db = getDb();
@@ -56,6 +89,57 @@ router.put('/:id/cinema', ...gate, async (req, res) => {
     const r = await db.prepare('UPDATE users SET cinema_id = ? WHERE user_id = ? AND role = ?').run(cinemaId, userId, ROLES.MANAGER);
     if (r.changes !== 1) return res.status(409).json({ error: 'Only a MANAGER can be limited to a cinema.', code: 'NOT_A_MANAGER' });
     res.json({ ok: true, userId, cinemaId });
+  } catch (e) {
+    if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
+    throw e;
+  }
+});
+
+router.post('/', ...gate, async (req, res) => {
+  const { username, email, password, fullName, phone, role, cinemaId } = req.body || {};
+  if (!username || !email || !password) return res.status(400).json({ error: 'Username, email and password are required' });
+  if (String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
+  if (!CREATABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER or TICKET_STAFF' });
+
+  const db = getDb();
+  const cinema = await cinemaFor(db, role, cinemaId);
+  if (cinema.error) return res.status(400).json({ error: cinema.error });
+  if (await db.prepare('SELECT 1 FROM users WHERE email = ? OR username = ?').get(email, username))
+    return res.status(409).json({ error: 'Email or username already in use' });
+
+  try {
+    const info = await db
+      .prepare('INSERT INTO users (username,email,password_hash,role,full_name,phone,cinema_id) VALUES (?,?,?,?,?,?,?)')
+      .run(username, email, bcrypt.hashSync(String(password), 10), role, fullName || null, phone || null, cinema.cinemaId);
+    res.status(201).json({ ok: true, userId: Number(info.lastInsertRowid) });
+  } catch (e) {
+    if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
+    throw e;
+  }
+});
+
+router.put('/:id/role', ...gate, async (req, res) => {
+  const userId = Number(req.params.id);
+  if (!Number.isInteger(userId) || userId <= 0) return res.status(400).json({ error: 'Invalid user id' });
+  const { role, cinemaId } = req.body || {};
+  if (!ASSIGNABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER, TICKET_STAFF or CUSTOMER' });
+  if (userId === req.user.id) return res.status(400).json({ error: 'You cannot change your own role.' });
+
+  const db = getDb();
+  try {
+    const user = await db.prepare('SELECT user_id, role FROM users WHERE user_id = ?').get(userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (user.role === ROLES.SUPERADMIN)
+      return res.status(409).json({ error: 'Superadmin accounts cannot be changed here.', code: 'SUPERADMIN_LOCKED' });
+    const cinema = await cinemaFor(db, role, cinemaId);
+    if (cinema.error) return res.status(400).json({ error: cinema.error });
+
+    // The old role is part of the condition, so a concurrent change is not overwritten silently.
+    const r = await db
+      .prepare('UPDATE users SET role = ?, cinema_id = ? WHERE user_id = ? AND role = ?')
+      .run(role, cinema.cinemaId, userId, user.role);
+    if (r.changes !== 1) return res.status(409).json({ error: 'The account changed. Refresh and try again.' });
+    res.json({ ok: true, userId, role, cinemaId: cinema.cinemaId });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
     throw e;
