@@ -289,19 +289,29 @@ const express = require('express');
     const withdraw = (who, id) => call(who, 'POST', `/void-requests/${id}/withdraw`, { note: 'Cashier left the company' });
     const approvedFor = async () => { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request; await approve(M1, r.id); return { s, id: r.id }; };
 
-    // 15a. Two reassignments and the requester's own confirmation at once: at most one hand-over, never two refunds,
+    // 15a. Two reassignments and the requester's own confirmation at once: never two refunds, every hand-over audited once,
     //      and the refunder on the record is always the person who held the refund at that moment.
-    let cWins = 0, rWins = 0, bad15a = 0;
+    let cWins = 0, rWins = 0, bad15a = 0, staleRefused = 0, notFound = 0;
+    const why15a = [];
     for (let i = 0; i < 8; i++) {
       const { s, id } = await approvedFor();
       const [r1, r2, c] = await Promise.all([reassign(M1, id, A2), reassign(M2, id, A3), complete(A, id)]);
       const q = await reqRow(id); const v = await pg.prepare('SELECT refunded_by FROM pos_voids WHERE request_id = ?').get(id);
       const wins = [r1, r2].filter((x) => x.status === 200).length;
       if (c.status === 201) { cWins++; if (!(v && Number(v.refunded_by) === A && q.status === 'COMPLETED' && wins === 0)) bad15a++; }
-      else { rWins++; if (!(wins === 1 && c.status === 404 && !v && q.status === 'APPROVED' && [A2, A3].includes(Number(q.assigned_to)))) bad15a++; else { const fin = await complete(Number(q.assigned_to), id); if (fin.status !== 201) bad15a++; } }
+      else {
+        // a hand-over won. Both can succeed one after the other (A -> A2, then A2 -> A3), so one or two; each is one audit row.
+        rWins++;
+        const handovers = await n("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'POS_VOID_REASSIGNED' AND entity_id = ?", s.saleId);
+        // the original holder is refused either way: 404 when it read the request after the hand-over, 409 when it read it just
+        // before and the database refused the stale holder's reversal (COMPLETE_CONFLICT)
+        if (c.status === 409) staleRefused++; else if (c.status === 404) notFound++;
+        if (!(wins >= 1 && wins <= 2 && handovers === wins && (c.status === 404 || c.status === 409) && !v && q.status === 'APPROVED' && [A2, A3].includes(Number(q.assigned_to)))) { bad15a++; why15a.push({ wins, handovers, c: c.status, v: !!v, status: q.status, to: q.assigned_to }); }
+        else { const fin = await complete(Number(q.assigned_to), id); if (fin.status !== 201) bad15a++; }
+      }
       if ((await n('SELECT COUNT(*) AS n FROM pos_voids WHERE sale_id = ?', s.saleId)) > 1) bad15a++;
     }
-    check(`reassign x2 + confirm at once (8 rounds; requester won ${cWins}, a hand-over won ${rWins}): never two refunds, refunder = holder`, bad15a === 0, { bad15a });
+    check(`reassign x2 + confirm at once (8 rounds; requester won ${cWins}, a hand-over won ${rWins}): never two refunds, refunder = holder; stale holder refused: ${notFound}x 404, ${staleRefused}x 409 by the database`, bad15a === 0, { bad15a, why15a });
 
     // 15b. A hand-over while the new holder and the old holder both try to confirm.
     let bad15b = 0;
