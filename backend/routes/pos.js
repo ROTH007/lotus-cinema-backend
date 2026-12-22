@@ -130,7 +130,7 @@ const saleHead = (r) => ({
 });
 
 const HEAD_SQL = `SELECT s.sale_id, s.receipt_no, s.cinema_id, s.currency, s.payment_method, s.total_cents, s.tendered_cents,
-  s.change_cents, s.status, s.created_at, u.username AS cashier_name
+  s.change_cents, s.status, s.created_at, COALESCE(NULLIF(u.full_name, ''), u.username) AS cashier_name
   FROM pos_sales s JOIN users u ON u.user_id = s.cashier_id`;
 
 async function loadReceipt(db, saleRow) {
@@ -159,7 +159,17 @@ router.get('/menu', ...gate(ROLES.POS_STAFF, ROLES.MANAGER, ROLES.SUPERADMIN), a
   const db = getDb();
   const rows = await db.prepare('SELECT item_id, name, name_km, category, item_size, price, image_url FROM concessions WHERE available = 1 ORDER BY category, price').all();
   const closed = req.pos.cinemaId === null ? undefined : (await closedCinemas(db)).get(req.pos.cinemaId);
+  // Who is signed in and where, from the database: the till header shows these, never anything the browser stored.
+  const me = await db.prepare('SELECT username, full_name FROM users WHERE user_id = ?').get(req.pos.userId);
+  let branch = null;
+  if (req.pos.cinemaId !== null) {
+    const b = (await branchesByCinema(db)).get(req.pos.cinemaId);
+    const c = b ? null : await db.prepare('SELECT name FROM cinemas WHERE cinema_id = ?').get(req.pos.cinemaId);
+    branch = b ? { name: b.name, nameKm: b.nameKm } : c ? { name: c.name, nameKm: c.name } : null;
+  }
   res.json({
+    cashier: { name: (me && (me.full_name || me.username)) || '' },
+    branch,
     cinemaId: req.pos.cinemaId,
     canSell: req.pos.role === ROLES.POS_STAFF && !closed,
     closedCode: closed || null,

@@ -52,6 +52,7 @@ test('a sale: prices, change and receipt come from the server', async (t) => {
   assert.strictEqual(s.cinemaId, 1);
   assert.strictEqual(s.receiptNo, `C1-${todayPhnomPenh().replace(/-/g, '')}-0001`);
   assert.strictEqual(s.branchName, 'Aeon Mall');
+  assert.strictEqual(s.cashier, 'Sok Dara'); // the full name, as the till header shows it
   assert.deepStrictEqual(s.items.map((i) => [i.name, i.unitCents, i.quantity, i.lineCents]), [['Popcorn', 450, 2, 900], ['Cola', 225, 1, 225]]);
   const second = await call(A, 'POST', '/sales', order());
   assert.match(second.body.sale.receiptNo, /-0002$/);
@@ -274,6 +275,18 @@ test('menu: prices in cents, only available items, who may open it', async (t) =
   assert.deepStrictEqual([m.cinemaId, m.canSell], [1, true]);
   assert.strictEqual((await call(SUPER, 'GET', '/menu')).body.canSell, false); // only a till sells
   assert.strictEqual((await call(CUST, 'GET', '/menu')).status, 403);
+});
+
+test('menu: the header facts come from the database: cashier name and cinema', async (t) => {
+  const { call, raw } = await setup(t);
+  let m = (await call(A, 'GET', '/menu')).body;
+  assert.deepStrictEqual([m.cashier.name, m.branch.name], ['Sok Dara', 'Aeon Mall']); // full name wins
+  m = (await call(B, 'GET', '/menu')).body;
+  assert.strictEqual(m.cashier.name, 'cashB'); // no full name: the username
+  assert.strictEqual((await call(C, 'GET', '/menu')).body.branch.name, 'Chip Mong');
+  raw.exec('DELETE FROM branches WHERE cinema_id = 1'); // no branch row: the cinema's own name
+  assert.strictEqual((await call(A, 'GET', '/menu')).body.branch.name, 'Aeon');
+  assert.strictEqual((await call(HEAD, 'GET', '/menu')).body.branch, null); // a head manager has no single cinema
 });
 
 test('the database itself refuses edits, deletes and wrong money', async (t) => {

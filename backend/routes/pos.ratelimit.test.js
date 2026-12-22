@@ -18,7 +18,7 @@ async function setup(t) {
   db = freshDb();
   const base = nextBase;
   nextBase += 10;
-  db.raw.exec(`INSERT INTO users VALUES (${base},'t0','POS_STAFF',1),(${base + 1},'t1','POS_STAFF',1),(${base + 2},'t2','POS_STAFF',2)`);
+  db.raw.exec(`INSERT INTO users (user_id, username, role, cinema_id) VALUES (${base},'t0','POS_STAFF',1),(${base + 1},'t1','POS_STAFF',1),(${base + 2},'t2','POS_STAFF',2)`);
   const app = express();
   app.use(express.json());
   app.set('trust proxy', 1); // as in server.js: a client-sent X-Forwarded-For must not pick its own bucket

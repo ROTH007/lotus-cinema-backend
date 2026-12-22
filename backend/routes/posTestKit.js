@@ -39,10 +39,11 @@ function freshDb(hook) {
   raw.exec(`
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     INSERT INTO cinemas VALUES (1,'Aeon'),(2,'Chip Mong');
-    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER REFERENCES cinemas(cinema_id));
-    INSERT INTO users VALUES (1,'cashA','POS_STAFF',1),(2,'cashB','POS_STAFF',1),(3,'cashC','POS_STAFF',2),
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER REFERENCES cinemas(cinema_id), full_name TEXT);
+    INSERT INTO users (user_id, username, role, cinema_id) VALUES (1,'cashA','POS_STAFF',1),(2,'cashB','POS_STAFF',1),(3,'cashC','POS_STAFF',2),
       (4,'mgr1','MANAGER',1),(5,'head','MANAGER',NULL),(6,'boss','SUPERADMIN',NULL),(7,'cust','CUSTOMER',NULL),
       (8,'nocin','POS_STAFF',NULL),(9,'ticket','TICKET_STAFF',NULL);
+    UPDATE users SET full_name = 'Sok Dara' WHERE user_id = 1;
     CREATE TABLE concessions (item_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, category TEXT, item_size TEXT, price REAL,
       image_url TEXT, description TEXT, available INTEGER DEFAULT 1);
     INSERT INTO concessions VALUES (1,'Popcorn','ពោត','POPCORN','L',4.5,NULL,NULL,1),(2,'Cola',NULL,'DRINK',NULL,2.25,NULL,NULL,1),
