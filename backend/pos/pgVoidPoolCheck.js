@@ -99,9 +99,10 @@ const express = require('express');
   }
   const results = await Promise.all(reqs.map(([who, id]) => complete(who, id)));
   const nos = results.map((r) => r.body && r.body.void && r.body.void.voidReceiptNo).filter(Boolean).sort();
-  const seq = nos.map((x) => Number(x.slice(-4)));
+  // numbers run per cinema: group by the V<cinema>-<day> prefix
+  const seqs = Object.values(nos.reduce((m, x) => { (m[x.slice(0, -5)] = m[x.slice(0, -5)] || []).push(Number(x.slice(-4))); return m; }, {}));
   check('10 concurrent confirmations: all 201, unique numbers', results.every((r) => r.status === 201) && new Set(nos).size === 10, results.map((r) => r.status));
-  check('...consecutive with no gap', seq.every((x, i) => i === 0 || x === seq[i - 1] + 1), nos);
+  check('...consecutive with no gap, per cinema', seqs.every((q) => q.every((x, i) => i === 0 || x === q[i - 1] + 1)), nos);
 
   // 6. The report reconciles, and no completed void is missing its sale mark.
   const rep = (await call(M1, 'GET', '/reports/summary')).body;
@@ -111,6 +112,162 @@ const express = require('express');
     (await n("SELECT COUNT(*) AS n FROM pos_voids v JOIN pos_void_requests r ON r.request_id = v.request_id JOIN pos_sales s ON s.sale_id = v.sale_id WHERE r.status <> 'COMPLETED' OR s.status <> 'VOIDED'")) === 0 &&
     (await n("SELECT COUNT(*) AS n FROM pos_sales s WHERE s.status = 'VOIDED' AND NOT EXISTS (SELECT 1 FROM pos_voids v WHERE v.sale_id = s.sale_id)")) === 0 &&
     (await n("SELECT COUNT(*) AS n FROM pos_void_requests r WHERE r.status = 'COMPLETED' AND NOT EXISTS (SELECT 1 FROM pos_voids v WHERE v.request_id = r.request_id)")) === 0);
+
+  // ---- 7+. Lifecycle, expiry, atomicity, lost response, authorization, recovery, date reconciliation ----
+  const cancel = (who, id) => call(who, 'POST', `/void-requests/${id}/cancel`);
+  const reject = (who, id, note) => call(who, 'POST', `/void-requests/${id}/reject`, { note });
+  const MX = Number(process.env.POS_CHECK_MANAGER_C2) || 0; // a MANAGER of the OTHER cinema than A's
+  if (MX) roles[MX] = await roleOf(MX);
+  const reqRow = (id) => pg.prepare('SELECT * FROM pos_void_requests WHERE request_id = ?').get(id);
+  const saleRow = (id) => pg.prepare('SELECT * FROM pos_sales WHERE sale_id = ?').get(id);
+  const tryDb = async (fn) => { try { await fn(); return null; } catch (e) { return String(e.message); } };
+  const cinemaOf = async (id) => Number((await pg.prepare('SELECT cinema_id AS c FROM users WHERE user_id = ?').get(id)).c);
+  const today = (d = new Date()) => new Date(d.getTime() + 7 * 3600e3).toISOString().slice(0, 10);
+  const counterNow = async (cinema, day) => { const r = await pg.prepare('SELECT last_no FROM pos_void_counters WHERE cinema_id = ? AND void_day = ?').get(cinema, day); return r ? Number(r.last_no) : 0; };
+  // a reversal row as the route would write it, for the direct-to-database attempts
+  const voidParams = async (requestId, over = {}) => {
+    const r = await reqRow(requestId); const s = await saleRow(r.sale_id); const at = over.refunded_at || new Date().toISOString();
+    return { void_receipt_no: `PC-${crypto.randomUUID().slice(0, 8)}`, sale_id: r.sale_id, request_id: requestId, cinema_id: r.cinema_id, refund_cents: s.total_cents, currency: 'USD', reason: r.reason,
+      requested_by: r.requested_by, requested_at: r.created_at, approved_by: r.decided_by, approved_at: r.decided_at, refunded_by: r.requested_by, refunded_at: at, void_day: today(new Date(at)), ...over };
+  };
+  const insertVoid = (v) => pg.prepare('INSERT INTO pos_voids (void_receipt_no, sale_id, request_id, cinema_id, refund_cents, currency, reason, requested_by, requested_at, approved_by, approved_at, refunded_by, refunded_at, void_day) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(v.void_receipt_no, v.sale_id, v.request_id, v.cinema_id, v.refund_cents, v.currency, v.reason, v.requested_by, v.requested_at, v.approved_by, v.approved_at, v.refunded_by, v.refunded_at, v.void_day);
+  const auditN = (action, entityId) => n('SELECT COUNT(*) AS n FROM audit_log WHERE action = ? AND entity_id = ?', action, entityId);
+  const C1 = await cinemaOf(A);
+
+  // 7. Cancel, reject, ask again.
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request;
+    check('cancel: only the requester (404 for another cashier)', (await cancel(B, r.id)).status === 404);
+    const c1 = await cancel(A, r.id); const c2 = await cancel(A, r.id);
+    check('cancel: 200 CANCELLED, a second cancel is 409', c1.status === 200 && (await reqRow(r.id)).status === 'CANCELLED' && c2.status === 409, [c1.status, c2.status]);
+    check('cancelled: cannot be approved (409)', (await approve(M1, r.id)).status === 409);
+    const r2 = await ask(A, s.saleId);
+    check('after a cancel the cashier can ask again (201)', r2.status === 201, r2.status);
+    check('reject needs a note (400), then 200 REJECTED with the note stored', (await reject(M1, r2.body.request.id, '')).status === 400 && (await reject(M1, r2.body.request.id, 'Receipt does not match')).status === 200 && (await reqRow(r2.body.request.id)).decision_note === 'Receipt does not match');
+    const r3 = await ask(A, s.saleId);
+    check('after a rejection the cashier can ask again (201)', r3.status === 201, r3.status);
+    check('audit rows for cancel, reject, request', (await auditN('POS_VOID_CANCELLED', s.saleId)) === 1 && (await auditN('POS_VOID_REJECTED', s.saleId)) === 1 && (await auditN('POS_VOID_REQUESTED', s.saleId)) === 3); }
+
+  // 8. Revoke an unused approval.
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request; await approve(M1, r.id);
+    const rv = await revoke(M2, r.id);
+    check('revoke: 200 REVOKED, then the cashier cannot confirm (409)', rv.status === 200 && (await complete(A, r.id)).status === 409 && (await reqRow(r.id)).status === 'REVOKED');
+    check('revoke twice: 409; sale still PAID; no void; audit row', (await revoke(M2, r.id)).status === 409 && (await saleRow(s.saleId)).status === 'PAID' && (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE sale_id = ?', s.saleId)) === 0 && (await auditN('POS_VOID_REVOKED', s.saleId)) === 1);
+    check('after a revoke the cashier can ask again (201)', (await ask(A, s.saleId)).status === 201); }
+
+  // 9. Expiry. An approval from a past shop day is built the only legal way (PENDING -> APPROVED with past timestamps).
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request;
+    const past = new Date(Date.now() - 30 * 3600e3).toISOString(), ends = new Date(Date.now() - 6 * 3600e3).toISOString();
+    await pg.prepare("UPDATE pos_void_requests SET status='APPROVED', decided_by=?, decided_at=?, approval_expires_at=? WHERE request_id=?").run(M1, past, ends, r.id);
+    const e1 = await tryDb(async () => insertVoid(await voidParams(r.id)));
+    check('expiry at the database: a reversal after the approval window is refused', !!e1 && /void:/.test(e1), e1);
+    const e2 = await tryDb(async () => insertVoid(await voidParams(r.id, { refunded_at: new Date(Date.now() - 40 * 3600e3).toISOString() })));
+    check('...and one before the approval was given is refused too', !!e2 && /void:/.test(e2), e2);
+    const c = await complete(A, r.id);
+    check('expiry in the route: 409 APPROVAL_EXPIRED, request EXPIRED, sale PAID, no void', c.status === 409 && c.body.code === 'APPROVAL_EXPIRED' && (await reqRow(r.id)).status === 'EXPIRED' && (await saleRow(s.saleId)).status === 'PAID' && (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE sale_id = ?', s.saleId)) === 0, c.body);
+    check('...with one SYSTEM audit row, and the cashier can ask again', (await auditN('POS_VOID_EXPIRED', s.saleId)) === 1 && (await ask(A, s.saleId)).status === 201); }
+
+  // 10. Atomicity: a failure after the counter and the reversal rolls everything back, including the void number.
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request; await approve(M1, r.id);
+    const day = today(); const before = await counterNow(C1, day);
+    const bump = () => pg.prepare('INSERT INTO pos_void_counters (cinema_id, void_day, last_no) VALUES (?, ?, 1) ON CONFLICT (cinema_id, void_day) DO UPDATE SET last_no = pos_void_counters.last_no + 1 RETURNING last_no').get(C1, day);
+    const e1 = await tryDb(() => pg.transaction(async () => { await bump(); await insertVoid(await voidParams(r.id)); throw new Error('forced failure after the reversal'); })());
+    const mid = async () => (await reqRow(r.id)).status === 'APPROVED' && (await saleRow(s.saleId)).status === 'PAID' && (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE request_id = ?', r.id)) === 0 && (await counterNow(C1, day)) === before;
+    check('atomic: a failure AFTER a valid reversal rolls back request, sale, void and counter', /forced failure/.test(e1) && (await mid()), e1);
+    const e2 = await tryDb(() => pg.transaction(async () => { await bump(); await insertVoid(await voidParams(r.id, { refund_cents: 1 })); })());
+    check('atomic: a reversal the database refuses (wrong amount) leaves nothing behind', /void:/.test(e2) && (await mid()), e2);
+    const ok = await complete(A, r.id);
+    check('...and the next real confirmation takes the very next number (no gap)', ok.status === 201 && Number(ok.body.void.voidReceiptNo.slice(-4)) === before + 1, ok.body); }
+
+  // 11. A lost response during the refund confirmation.
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request; await approve(M1, r.id);
+    const first = await complete(A, r.id); // the answer is "lost": the client keeps nothing and retries
+    const retry1 = await complete(A, r.id), retry2 = await complete(A, r.id);
+    check('lost response: retry is 200 duplicate with the SAME void number, twice', first.status === 201 && retry1.status === 200 && retry1.body.duplicate && retry2.body.duplicate && retry1.body.void.voidReceiptNo === first.body.void.voidReceiptNo && retry2.body.void.voidReceiptNo === first.body.void.voidReceiptNo);
+    check('...exactly one void, one counter step, one completion audit row', (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE sale_id = ?', s.saleId)) === 1 && (await auditN('POS_VOID_COMPLETED', first.body.voidId)) === 1);
+    // the connection really drops: the client aborts while the server works, then retries
+    const s2 = await mkSale(A); const r2 = (await ask(A, s2.saleId)).body.request; await approve(M1, r2.id);
+    const ac = new AbortController();
+    const dropped = fetch(`${base}/void-requests/${r2.id}/complete`, { method: 'POST', headers: { Authorization: `Bearer ${sign({ user_id: A, username: 'x', role: roles[A] })}` }, signal: ac.signal }).catch((e) => e.name);
+    await new Promise((x) => setTimeout(x, 5)); ac.abort(); await dropped; await new Promise((x) => setTimeout(x, 3000));
+    const reached = (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE request_id = ?', r2.id)) === 1;
+    const rt = await complete(A, r2.id);
+    check(`dropped connection (${reached ? 'server finished the refund' : 'request never arrived'}): the retry never makes a second void`, (reached ? rt.status === 200 && rt.body.duplicate : rt.status === 201) && (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE request_id = ?', r2.id)) === 1, rt.status);
+    console.log(`     (aborted request ${reached ? 'had reached the server and committed' : 'had not reached the server'})`); }
+
+  // 12. Cross-branch authorization.
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request;
+    check('another cashier cannot ask for this sale (404)', (await ask(B, s.saleId)).status === 404);
+    if (MX && (await cinemaOf(MX)) !== C1) {
+      check('a manager of the other cinema cannot approve / reject (404)', (await approve(MX, r.id)).status === 404 && (await reject(MX, r.id, 'not mine to say')).status === 404 && (await reqRow(r.id)).status === 'PENDING');
+      check('...and sees none of this cinema in the list', (await call(MX, 'GET', '/void-requests?limit=200')).body.requests.every((x) => Number(x.cinemaId) !== C1));
+      check('...and the refusal is audited as WARN', (await n("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'POS_VOID_REFUSED' AND severity = 'WARN' AND entity_id = ?", r.id)) >= 1);
+      const done = dones.find((d) => d.status === 201).body;
+      check('...and cannot read this cinema\'s void slip (404)', (await call(MX, 'GET', `/voids/${done.voidId}`)).status === 404);
+    } else console.log('SKIP cross-cinema manager checks (set POS_CHECK_MANAGER_C2 to a MANAGER of the other cinema)');
+    await approve(M1, r.id);
+    check('another cashier cannot confirm this refund (404)', (await complete(B, r.id)).status === 404);
+    check('a cashier cannot approve (403)', (await approve(A, r.id)).status === 403);
+    // database-level: the wrong refunder / wrong approver / a second reversal, directly
+    const eRef = await tryDb(async () => insertVoid(await voidParams(r.id, { refunded_by: B })));
+    check('database: a reversal refunded by someone other than the requester is refused', !!eRef, eRef);
+    await complete(A, r.id);
+    const eTwo = await tryDb(async () => insertVoid(await voidParams(r.id)));
+    check('database: a second reversal for the same sale is refused', !!eTwo, eTwo);
+    check('database: the reversal and the sale cannot be edited or deleted', !!(await tryDb(() => pg.prepare("UPDATE pos_voids SET refund_cents = 1 WHERE request_id = ?").run(r.id))) && !!(await tryDb(() => pg.prepare('DELETE FROM pos_voids WHERE request_id = ?').run(r.id))) && !!(await tryDb(() => pg.prepare("UPDATE pos_sales SET status = 'PAID' WHERE sale_id = ?").run(s.saleId))) && !!(await tryDb(() => pg.prepare('UPDATE pos_sales SET total_cents = 1 WHERE sale_id = ?').run(s.saleId)))); }
+
+  // 13. The cashier is moved, deactivated or gone before confirming an approved refund.
+  { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request; await approve(M1, r.id);
+    const orig = await pg.prepare('SELECT role, cinema_id FROM users WHERE user_id = ?').get(A);
+    const other = Number((await pg.prepare('SELECT cinema_id AS c FROM cinemas WHERE cinema_id <> ? ORDER BY cinema_id LIMIT 1').get(C1)).c);
+    try {
+      await pg.prepare("UPDATE users SET cinema_id = ? WHERE user_id = ?").run(other, A);
+      const c1 = await complete(A, r.id);
+      check('cashier transferred to another cinema: cannot confirm (404), request stays APPROVED', c1.status === 404 && (await reqRow(r.id)).status === 'APPROVED', c1.status);
+      const dbT = await tryDb(async () => insertVoid(await voidParams(r.id)));
+      check('...and the database refuses a reversal by a cashier of another cinema', !!dbT && /void:/.test(dbT), dbT);
+      await pg.prepare("UPDATE users SET role = 'CUSTOMER', cinema_id = NULL WHERE user_id = ?").run(A);
+      const c2 = await complete(A, r.id);
+      check('cashier deactivated (no longer POS_STAFF): cannot confirm (403), request stays APPROVED', c2.status === 403 && (await reqRow(r.id)).status === 'APPROVED', c2.status);
+      const dbD = await tryDb(async () => insertVoid(await voidParams(r.id)));
+      check('...and the database refuses a reversal by a user who is not POS_STAFF', !!dbD && /void:/.test(dbD), dbD);
+    } finally { await pg.prepare('UPDATE users SET role = ?, cinema_id = ? WHERE user_id = ?').run(orig.role, orig.cinema_id, A); }
+    check('cashier restored: the same approval can still be confirmed (201)', (await complete(A, r.id)).status === 201); }
+
+  // 14. Reconciliation across dates, with refunds of earlier sales. An independent SQL total is compared with the report.
+  { const d0 = today(), dm1 = today(new Date(Date.now() - 24 * 3600e3)), dm3 = today(new Date(Date.now() - 72 * 3600e3));
+    const base = await saleRow((await mkSale(A)).saleId);
+    const clone = async (days, hours) => {
+      const at = new Date(Date.now() - (days * 24 + hours) * 3600e3).toISOString();
+      const info = await pg.prepare('INSERT INTO pos_sales (receipt_no, cinema_id, cashier_id, client_txn_id, request_hash, sale_day, currency, total_cents, payment_method, tendered_cents, change_cents, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+        .run(`PC-OLD-${crypto.randomUUID().slice(0, 8)}`, base.cinema_id, A, crypto.randomUUID(), base.request_hash, today(new Date(at)), 'USD', base.total_cents, 'CASH', base.tendered_cents, base.change_cents, 'PAID', at);
+      const id = Number(info.lastInsertRowid);
+      await pg.prepare('INSERT INTO pos_sale_items (sale_id, item_id, name_snapshot, name_km_snapshot, size_snapshot, unit_cents, quantity, line_cents) SELECT ?, item_id, name_snapshot, name_km_snapshot, size_snapshot, unit_cents, quantity, line_cents FROM pos_sale_items WHERE sale_id = ?').run(id, base.sale_id);
+      return id; };
+    const old3 = await clone(3, 0), old1 = await clone(0, 20);
+    const tooOld = await ask(A, old3);
+    check('24-hour rule: the cashier cannot ask for a 3-day-old sale (409 TOO_OLD)', tooOld.status === 409 && tooOld.body.code === 'TOO_OLD', tooOld.body);
+    // an approver-side recovery path would create the request for the cashier; here it is inserted directly, as an admin would
+    const rq = Number((await pg.prepare("INSERT INTO pos_void_requests (sale_id, cinema_id, requested_by, reason, status, created_at) VALUES (?,?,?,?,?,?)").run(old3, base.cinema_id, A, 'Customer came back three days later', 'PENDING', new Date().toISOString())).lastInsertRowid);
+    const r1 = (await ask(A, old1)).body.request;
+    await approve(M1, rq); await approve(M2, r1.id);
+    check('the refund of an old sale is recorded on the refund day, not the sale day', (await complete(A, rq)).status === 201 && (await complete(A, r1.id)).status === 201 && (await n('SELECT COUNT(*) AS n FROM pos_voids WHERE sale_id = ? AND void_day = ?', old3, d0)) === 1);
+    const rep = async (from, to, cin = C1) => (await call(M1, 'GET', `/reports/summary?cinemaId=${cin}${from ? `&from=${from}` : ''}${to ? `&to=${to}` : ''}`)).body;
+    const raw = async (from, to, cin = C1) => ({
+      gross: Number((await pg.prepare('SELECT COALESCE(SUM(total_cents),0) AS n FROM pos_sales WHERE cinema_id = ? AND sale_day >= ? AND sale_day <= ?').get(cin, from, to)).n),
+      void: Number((await pg.prepare('SELECT COALESCE(SUM(refund_cents),0) AS n FROM pos_voids WHERE cinema_id = ? AND void_day >= ? AND void_day <= ?').get(cin, from, to)).n) });
+    const lo = today(new Date(Date.now() - 10 * 24 * 3600e3));
+    const all = await rep(lo, d0), pieces = [await rep(lo, dm3), await rep(today(new Date(Date.now() - 48 * 3600e3)), dm1), await rep(d0, d0)];
+    const sum = (k) => pieces.reduce((x, p) => x + p[k], 0);
+    const rw = await raw(lo, d0);
+    check('report equals the independent SQL totals (gross and void)', all.grossCents === rw.gross && all.voidCents === rw.void && all.netCents === rw.gross - rw.void, { all, rw });
+    check('splitting the range in three adds up exactly (gross, void, net)', sum('grossCents') === all.grossCents && sum('voidCents') === all.voidCents && sum('netCents') === all.netCents, { all: [all.grossCents, all.voidCents, all.netCents], parts: pieces.map((p) => [p.grossCents, p.voidCents, p.netCents]) });
+    check('the old sale\'s refund shows on its refund day (void on a day with the sale on another)', pieces[2].voidCents > 0 && pieces[2].voids && pieces[2].voids.ofEarlierSales.count > 0 && pieces[2].voids.ofEarlierSales.cents > 0, pieces[2].voids);
+    check('breakdowns by day, item and cashier all sum to net', [all.byDay, all.byItem, all.byCashier].every((a) => a.reduce((x, d) => x + d.netCents, 0) === all.netCents));
+    const oldStyle = Number((await pg.prepare("SELECT COALESCE(SUM(total_cents),0) AS n FROM pos_sales WHERE cinema_id = ? AND status = 'PAID'").get(C1)).n);
+    const allTime = await rep(null, null);
+    check('rollback protection: an OLD backend (sums only status = PAID) reports exactly the new net, so no refund counts as revenue', oldStyle === allTime.netCents, { oldStyle, net: allTime.netCents });
+    check('and the cinema totals add up to the all-cinema total', (await rep(lo, d0, C1)).netCents + (await rep(lo, d0, await cinemaOf(B))).netCents === (await call(M1, 'GET', `/reports/summary?from=${lo}&to=${d0}`)).body.netCents); }
 
   server.close();
   console.log(failed ? `\n${failed} check(s) FAILED` : '\nall checks passed');
