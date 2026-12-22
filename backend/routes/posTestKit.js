@@ -56,7 +56,7 @@ function freshDb(hook) {
       entity_id INTEGER, severity TEXT DEFAULT 'INFO', detail_json TEXT, ip TEXT, created_at TEXT);
   `);
   raw.exec(tables('INTEGER PRIMARY KEY AUTOINCREMENT') + SQLITE_TRIGGERS + kioskTriggers);
-  raw.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + voids.SQLITE_TRIGGERS);
+  raw.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT', true) + voids.SQLITE_TRIGGERS);
   return wrap(raw, hook);
 }
 

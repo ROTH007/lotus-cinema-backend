@@ -6,7 +6,10 @@
 //   POST /api/pos/void-requests/:id/approve    MANAGER (own cinema), SUPERADMIN    { note? }   authorizes the refund
 //   POST /api/pos/void-requests/:id/reject     MANAGER (own cinema), SUPERADMIN    { note }    the cashier sees the reason
 //   POST /api/pos/void-requests/:id/revoke     MANAGER (own cinema), SUPERADMIN    { note? }   withdraws an approval not yet used
-//   POST /api/pos/void-requests/:id/complete   POS_STAFF (the requester)           the cash has been handed back: records the void
+//   POST /api/pos/void-requests/:id/withdraw   MANAGER (own cinema), SUPERADMIN    { note } closes a request whose cashier is no longer POS_STAFF here
+//   POST /api/pos/void-requests/:id/reassign   MANAGER (own cinema), SUPERADMIN    { assignTo, note, cashNotReturned: true } hands an approved refund to another cashier
+//   GET  /api/pos/staff                        MANAGER (own cinema), SUPERADMIN    ?cinemaId   the POS_STAFF who can take a refund over
+//   POST /api/pos/void-requests/:id/complete   POS_STAFF (whoever holds the refund)  the cash has been handed back: records the void
 //   GET  /api/pos/voids/:id                    requester, MANAGER (own cinema), SUPERADMIN    the void slip
 //
 // Roles and cinemas come from the users table on every call. The approval only authorizes; the money moves, and the void is
@@ -21,7 +24,7 @@ const { rateLimit } = require('../utils/rateLimit');
 const { auditUser, auditSystem } = require('../utils/audit');
 const { shopDay, endOfShopDay } = require('../utils/shopTime');
 const { bad, gate, checkCinemaQuery } = require('../pos/access');
-const { REQUEST_SQL, requestView, VOID_SQL, voidSlip } = require('../pos/voidData');
+const { NAME, REQUEST_SQL, requestView, VOID_SQL, voidSlip } = require('../pos/voidData');
 
 const router = asyncRouter(express.Router());
 
@@ -30,7 +33,7 @@ const REASON_MAX = 500;
 const NOTE_MAX = 500;
 const REJECT_NOTE_MIN = 5;
 const REQUEST_WINDOW_MS = 24 * 3600 * 1000; // a cashier can ask within a day of the sale; an approver is never limited
-const STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED', 'REVOKED', 'EXPIRED', 'COMPLETED'];
+const STATUSES = ['PENDING', 'APPROVED', 'REJECTED', 'CANCELLED', 'REVOKED', 'EXPIRED', 'COMPLETED', 'WITHDRAWN'];
 
 const toId = (v) => {
   const n = Number(v);
@@ -147,7 +150,8 @@ router.get('/void-requests', ...gate(ROLES.POS_STAFF, ROLES.MANAGER, ROLES.SUPER
   const w = [];
   const p = [];
   const { role, cinemaId, userId } = req.pos;
-  if (role === ROLES.POS_STAFF) { w.push('r.requested_by = ?'); p.push(userId); }
+  // a cashier sees what they asked for and what was handed to them
+  if (role === ROLES.POS_STAFF) { w.push('(r.requested_by = ? OR r.assigned_to = ?)'); p.push(userId, userId); }
   if (cinemaId !== null) { w.push('r.cinema_id = ?'); p.push(cinemaId); }
   else if (req.query.cinemaId !== undefined) { w.push('r.cinema_id = ?'); p.push(Number(req.query.cinemaId)); }
   if (req.query.status !== undefined) {
@@ -220,6 +224,104 @@ router.post('/void-requests/:id/approve', ...approvers, voidLimit, (req, res) =>
 router.post('/void-requests/:id/reject', ...approvers, voidLimit, (req, res) => approverAction(req, res, 'reject'));
 router.post('/void-requests/:id/revoke', ...approvers, voidLimit, (req, res) => approverAction(req, res, 'revoke'));
 
+/* ---------------- recovery: a stranded request, or a refund nobody can hand over ---------------- */
+
+const cashierHere = async (db, userId, cinemaId) => {
+  const u = await db.prepare('SELECT user_id, role, cinema_id FROM users WHERE user_id = ?').get(userId);
+  return !!u && u.role === ROLES.POS_STAFF && Number(u.cinema_id) === Number(cinemaId);
+};
+
+// The cashiers an approver may hand a refund to.
+router.get('/staff', ...approvers, async (req, res) => {
+  if (!checkCinemaQuery(req, res)) return;
+  const cinemaId = req.pos.cinemaId !== null ? req.pos.cinemaId : req.query.cinemaId !== undefined ? Number(req.query.cinemaId) : null;
+  const db = getDb();
+  const rows = await db
+    .prepare(`SELECT user_id, ${NAME('users')} AS name, cinema_id FROM users WHERE role = 'POS_STAFF' AND cinema_id IS NOT NULL${cinemaId !== null ? ' AND cinema_id = ?' : ''} ORDER BY name`)
+    .all(...(cinemaId !== null ? [cinemaId] : []));
+  res.json({ staff: rows.map((r) => ({ id: Number(r.user_id), name: r.name, cinemaId: Number(r.cinema_id) })) });
+});
+
+// Withdraw: the cashier who asked is no longer a POS_STAFF member of this cinema (moved, deactivated), so nobody can ever
+// confirm or cancel it. An approver closes it with a note. The sale stays PAID and no money moves. Revoke and reject stay
+// for cashiers who are still here.
+router.post('/void-requests/:id/withdraw', ...approvers, voidLimit, async (req, res) => {
+  const id = toId(req.params.id);
+  if (!id) return bad(res, 404, 'NOT_FOUND', 'Request not found');
+  const note = clean(req.body && req.body.note, REJECT_NOTE_MIN, NOTE_MAX);
+  if (!note) return bad(res, 400, 'NOTE_REQUIRED', `Say why: a note of ${REJECT_NOTE_MIN} to ${NOTE_MAX} characters.`);
+  const db = getDb();
+  const { userId } = req.pos;
+  await expireStale(db, { requestId: id });
+  try {
+    await db.transaction(async () => {
+      const row = await db.prepare('SELECT request_id, sale_id, cinema_id, requested_by, status FROM pos_void_requests WHERE request_id = ?').get(id);
+      if (!row || !inScope(req, row.cinema_id)) throw fail(404, { error: 'Request not found', code: 'NOT_FOUND', refused: !!row });
+      if (row.status !== 'PENDING' && row.status !== 'APPROVED') throw fail(409, { error: 'Only a request that is still open can be withdrawn.', code: 'NOT_OPEN', status: row.status });
+      if (await cashierHere(db, row.requested_by, row.cinema_id)) throw fail(409, { error: 'The cashier is still here: reject, revoke or reassign instead.', code: 'NOT_STRANDED' });
+      const done = await db
+        .prepare("UPDATE pos_void_requests SET status = 'WITHDRAWN', closed_by = ?, closed_at = ?, closed_note = ? WHERE request_id = ? AND status IN ('PENDING','APPROVED')")
+        .run(userId, nowIso(), note, id);
+      if (done.changes !== 1) throw fail(409, { error: 'This request changed at the same moment.', code: 'CHANGED' });
+      await auditUser(db, userId, 'POS_VOID_WITHDRAWN', 'pos_sale', Number(row.sale_id), { requestId: id, requestedBy: Number(row.requested_by), previousStatus: row.status, note }, 'WARN', req.ip);
+    })();
+  } catch (e) {
+    if (e.httpStatus) {
+      if (e.body.refused) await refuse(db, req, 'pos_void_request', id, 'OUT_OF_SCOPE');
+      const { refused, ...body } = e.body;
+      return res.status(e.httpStatus).json(body);
+    }
+    if (isGuardError(e)) return bad(res, 403, 'NOT_ALLOWED', 'You are not allowed to withdraw this request.');
+    throw e;
+  }
+  res.json({ request: await requestById(db, id) });
+});
+
+// Reassign: an approved refund goes to another POS_STAFF member of the SAME cinema. The requester and the approver stay on
+// the record; the audit log keeps every hand-over. The approver must say that no cash has been handed to the customer yet:
+// if that is unknown, this is refused, because two people could otherwise pay the same refund.
+router.post('/void-requests/:id/reassign', ...approvers, voidLimit, async (req, res) => {
+  const id = toId(req.params.id);
+  if (!id) return bad(res, 404, 'NOT_FOUND', 'Request not found');
+  const body = req.body || {};
+  if (body.cashNotReturned !== true) return bad(res, 400, 'CASH_STATUS_UNCERTAIN', 'Confirm that no cash has been handed to the customer yet. If you are not sure, find out first.');
+  const note = clean(body.note, REJECT_NOTE_MIN, NOTE_MAX);
+  if (!note) return bad(res, 400, 'NOTE_REQUIRED', `Say why: a note of ${REJECT_NOTE_MIN} to ${NOTE_MAX} characters.`);
+  const assignTo = toId(body.assignTo);
+  if (!assignTo) return bad(res, 400, 'BAD_ASSIGNEE', 'Choose the cashier who will hand the cash back.');
+  const db = getDb();
+  const { userId } = req.pos;
+  await expireStale(db, { requestId: id });
+  try {
+    await db.transaction(async () => {
+      const row = await db.prepare('SELECT request_id, sale_id, cinema_id, requested_by, decided_by, assigned_to, status FROM pos_void_requests WHERE request_id = ?').get(id);
+      if (!row || !inScope(req, row.cinema_id)) throw fail(404, { error: 'Request not found', code: 'NOT_FOUND', refused: !!row });
+      if (row.status !== 'APPROVED') throw fail(409, { error: 'Only an approved refund, not yet confirmed, can be reassigned.', code: 'NOT_APPROVED', status: row.status });
+      const holder = Number(row.assigned_to == null ? row.requested_by : row.assigned_to);
+      if (assignTo === Number(row.requested_by)) throw fail(400, { error: 'The cashier who asked cannot be given it back.', code: 'BAD_ASSIGNEE' });
+      if (assignTo === holder) throw fail(409, { error: 'That cashier already holds this refund.', code: 'SAME_ASSIGNEE' });
+      if (!(await cashierHere(db, assignTo, row.cinema_id))) throw fail(400, { error: 'The refund can only go to a POS_STAFF member of the same cinema.', code: 'BAD_ASSIGNEE' });
+      const at = nowIso();
+      // the holder is part of the condition: if someone reassigned or confirmed meanwhile, this changes nothing
+      const done = await db
+        .prepare("UPDATE pos_void_requests SET assigned_to = ?, assigned_by = ?, assigned_at = ?, assigned_note = ? WHERE request_id = ? AND status = 'APPROVED' AND COALESCE(assigned_to, requested_by) = ?")
+        .run(assignTo, userId, at, note, id, holder);
+      if (done.changes !== 1) throw fail(409, { error: 'This refund changed at the same moment. Look again.', code: 'CHANGED' });
+      await auditUser(db, userId, 'POS_VOID_REASSIGNED', 'pos_sale', Number(row.sale_id),
+        { requestId: id, requestedBy: Number(row.requested_by), approvedBy: Number(row.decided_by), from: holder, to: assignTo, note, cashNotReturned: true }, 'WARN', req.ip);
+    })();
+  } catch (e) {
+    if (e.httpStatus) {
+      if (e.body.refused) await refuse(db, req, 'pos_void_request', id, 'OUT_OF_SCOPE');
+      const { refused, ...b } = e.body;
+      return res.status(e.httpStatus).json(b);
+    }
+    if (isGuardError(e)) return bad(res, 409, 'NOT_ALLOWED', 'This refund cannot be reassigned any more.');
+    throw e;
+  }
+  res.json({ request: await requestById(db, id) });
+});
+
 /* ---------------- the cashier hands the cash back ---------------- */
 
 router.post('/void-requests/:id/complete', ...gate(ROLES.POS_STAFF), voidLimit, async (req, res) => {
@@ -233,8 +335,8 @@ router.post('/void-requests/:id/complete', ...gate(ROLES.POS_STAFF), voidLimit, 
     const v = await db.prepare(`${VOID_SQL} WHERE v.request_id = ?`).get(id);
     return v ? voidSlip(db, v) : null;
   };
-  const row = await db.prepare('SELECT request_id, sale_id, cinema_id, requested_by, reason, created_at, decided_by, decided_at, status FROM pos_void_requests WHERE request_id = ? AND requested_by = ?').get(id, userId);
-  // only the requester can confirm the refund, and only from the cinema it belongs to
+  // whoever holds the refund (the requester, or the cashier it was reassigned to) can confirm it, and only from its own cinema
+  const row = await db.prepare('SELECT request_id, sale_id, cinema_id, requested_by, reason, created_at, decided_by, decided_at, status FROM pos_void_requests WHERE request_id = ? AND COALESCE(assigned_to, requested_by) = ?').get(id, userId);
   if (!row || Number(row.cinema_id) !== req.pos.cinemaId) return bad(res, 404, 'NOT_FOUND', 'Request not found');
   if (row.status === 'COMPLETED') return res.status(200).json({ duplicate: true, void: await slipOf() }); // a retry after a dropped answer
   if (row.status !== 'APPROVED') {
@@ -282,7 +384,7 @@ router.get('/voids/:id', ...gate(ROLES.POS_STAFF, ROLES.MANAGER, ROLES.SUPERADMI
   if (!id) return bad(res, 404, 'NOT_FOUND', 'Void not found');
   const w = ['v.void_id = ?'];
   const p = [id];
-  if (req.pos.role === ROLES.POS_STAFF) { w.push('v.requested_by = ?'); p.push(req.pos.userId); }
+  if (req.pos.role === ROLES.POS_STAFF) { w.push('(v.requested_by = ? OR v.refunded_by = ?)'); p.push(req.pos.userId, req.pos.userId); }
   if (req.pos.cinemaId !== null) { w.push('v.cinema_id = ?'); p.push(req.pos.cinemaId); }
   const db = getDb();
   const v = await db.prepare(`${VOID_SQL} WHERE ${w.join(' AND ')}`).get(...p);

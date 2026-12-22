@@ -574,9 +574,197 @@ test('database: sales and reversals cannot be edited or deleted; only the revers
   assert.deepStrictEqual([count(s.raw, 'pos_voids'), row(s.raw, 'SELECT status FROM pos_sales WHERE sale_id = ?', id).status], [1, 'VOIDED']);
 });
 
+/* ======================= recovery: withdraw and reassign ======================= */
+
+const strand = (raw, user = A) => raw.prepare("UPDATE users SET role = 'CUSTOMER', cinema_id = NULL WHERE user_id = ?").run(user);
+const restore = (raw, user = A, cinema = 1) => raw.prepare("UPDATE users SET role = 'POS_STAFF', cinema_id = ? WHERE user_id = ?").run(cinema, user);
+const withdraw = (s, who, id, note = 'Cashier left the company') => s.call(who, 'POST', `/void-requests/${id}/withdraw`, { note });
+const reassign = (s, who, id, assignTo, extra = {}) => s.call(who, 'POST', `/void-requests/${id}/reassign`, { assignTo, note: 'Cashier went home sick', cashNotReturned: true, ...extra });
+const audit = (raw, action) => raw.prepare('SELECT actor_id, entity_id, severity, detail_json FROM audit_log WHERE action = ? ORDER BY audit_id').all(action);
+
+test('withdraw: an approver closes a request whose cashier is gone; a cashier who is still here cannot be bypassed', async (t) => {
+  const s = await setup(t);
+  const sale = await s.sale(A);
+  const rq = (await s.ask(A, sale.saleId)).body.request;
+  assert.deepStrictEqual([(await withdraw(s, MGR1, rq.id)).status, (await withdraw(s, MGR1, rq.id)).body.code], [409, 'NOT_STRANDED']);
+  strand(s.raw);
+  assert.strictEqual((await withdraw(s, A, rq.id)).status, 403, 'a cashier cannot withdraw');
+  assert.strictEqual((await withdraw(s, MGR1, rq.id, 'x')).status, 400, 'a real note is required');
+  const refusedOther = await withdraw(s, MGR2, rq.id);
+  assert.strictEqual(refusedOther.status, 404, 'another cinema\'s manager sees nothing');
+  assert.ok(audit(s.raw, 'POS_VOID_REFUSED').length >= 1);
+  const ok = await withdraw(s, MGR1, rq.id);
+  assert.strictEqual(ok.status, 200);
+  assert.deepStrictEqual([ok.body.request.status, ok.body.request.closedBy.id, ok.body.request.closedNote, ok.body.request.requestedBy.id], ['WITHDRAWN', MGR1, 'Cashier left the company', A]);
+  assert.strictEqual(row(s.raw, 'SELECT status FROM pos_sales WHERE sale_id = ?', sale.saleId).status, 'PAID');
+  assert.strictEqual(count(s.raw, 'pos_voids'), 0);
+  const au = audit(s.raw, 'POS_VOID_WITHDRAWN');
+  assert.deepStrictEqual([au.length, au[0].actor_id, au[0].entity_id], [1, MGR1, sale.saleId]);
+  assert.strictEqual(JSON.parse(au[0].detail_json).previousStatus, 'PENDING');
+  assert.strictEqual((await withdraw(s, MGR1, rq.id)).body.code, 'NOT_OPEN', 'a second withdrawal is a 409');
+  // the sale is free again once the cashier is back
+  restore(s.raw);
+  assert.strictEqual((await s.ask(A, sale.saleId, 'Asking again after coming back')).status, 201);
+});
+
+test('withdraw: an approved request, the head manager and the superadmin; a completed one cannot be', async (t) => {
+  const s = await setup(t);
+  const a = await s.approved(A, MGR1);
+  strand(s.raw);
+  const w = await withdraw(s, SUPER, a.request.id);
+  assert.deepStrictEqual([w.status, w.body.request.status], [200, 'WITHDRAWN']);
+  assert.strictEqual(JSON.parse(audit(s.raw, 'POS_VOID_WITHDRAWN')[0].detail_json).previousStatus, 'APPROVED');
+  restore(s.raw);
+  const b = await s.approved(A, MGR1);
+  assert.strictEqual((await s.complete(A, b.request.id)).status, 201);
+  strand(s.raw);
+  assert.deepStrictEqual([(await withdraw(s, HEAD, b.request.id)).status, (await withdraw(s, HEAD, b.request.id)).body.code], [409, 'NOT_OPEN']);
+  assert.strictEqual(count(s.raw, 'pos_voids'), 1);
+});
+
+test('reassign: an approved refund goes to another cashier of the same cinema; requester and approver stay on the record', async (t) => {
+  const s = await setup(t);
+  const a = await s.approved(A, MGR1);
+  const id = a.request.id;
+  s.raw.exec("INSERT INTO users (user_id, username, role, cinema_id, full_name) VALUES (11,'cashD','POS_STAFF',1,'Chan Dy')");
+  const pending = (await s.ask(B, (await s.sale(B)).saleId)).body.request;
+  assert.deepStrictEqual([(await reassign(s, MGR1, pending.id, 11)).status, (await reassign(s, MGR1, pending.id, 11)).body.code], [409, 'NOT_APPROVED']);
+  // refused: the cash status is not certain, nobody to give it to, wrong place, wrong person
+  assert.strictEqual((await s.call(MGR1, 'POST', `/void-requests/${id}/reassign`, { assignTo: B, note: 'Cashier went home sick' })).body.code, 'CASH_STATUS_UNCERTAIN');
+  assert.strictEqual((await reassign(s, MGR1, id, B, { cashNotReturned: false })).body.code, 'CASH_STATUS_UNCERTAIN');
+  assert.strictEqual((await reassign(s, MGR1, id, B, { cashNotReturned: 'yes' })).body.code, 'CASH_STATUS_UNCERTAIN');
+  assert.strictEqual((await reassign(s, MGR1, id, B, { note: '' })).body.code, 'NOTE_REQUIRED');
+  assert.strictEqual((await reassign(s, MGR1, id, undefined)).body.code, 'BAD_ASSIGNEE');
+  assert.strictEqual((await reassign(s, MGR1, id, C)).body.code, 'BAD_ASSIGNEE', 'another cinema\'s cashier');
+  assert.strictEqual((await reassign(s, MGR1, id, A)).body.code, 'BAD_ASSIGNEE', 'the cashier who asked');
+  assert.strictEqual((await reassign(s, MGR1, id, CUST)).body.code, 'BAD_ASSIGNEE');
+  assert.strictEqual((await reassign(s, MGR1, id, MGR1)).body.code, 'BAD_ASSIGNEE', 'an approver is not a cashier');
+  assert.strictEqual((await reassign(s, MGR2, id, B)).status, 404, 'another cinema\'s manager');
+  assert.strictEqual((await reassign(s, A, id, B)).status, 403, 'a cashier cannot reassign');
+  assert.strictEqual(row(s.raw, 'SELECT assigned_to FROM pos_void_requests WHERE request_id = ?', id).assigned_to, null);
+  assert.strictEqual(audit(s.raw, 'POS_VOID_REASSIGNED').length, 0);
+
+  const r = await reassign(s, HEAD, id, B);
+  assert.strictEqual(r.status, 200);
+  const q = r.body.request;
+  assert.deepStrictEqual([q.status, q.requestedBy.id, q.decidedBy.id, q.assignedTo.id, q.assignedBy.id, q.refunder.id, q.refunderActive], ['APPROVED', A, MGR1, B, HEAD, B, true]);
+  assert.strictEqual((await reassign(s, HEAD, id, B)).body.code, 'SAME_ASSIGNEE');
+  assert.strictEqual((await s.complete(A, id)).status, 404, 'the cashier who asked can no longer hand it back');
+  assert.strictEqual((await s.cancel(A, id)).status, 409);
+  const mine = (await s.call(B, 'GET', '/void-requests?status=APPROVED')).body.requests;
+  assert.ok(mine.some((x) => x.id === id), 'the new holder sees it');
+  // and once more: D takes it over from B
+  assert.strictEqual((await reassign(s, MGR1, id, 11)).status, 200);
+  assert.strictEqual((await s.complete(B, id)).status, 404);
+  const done = await s.complete(11, id);
+  assert.strictEqual(done.status, 201);
+  const slip = done.body.void;
+  assert.deepStrictEqual([slip.requestedBy.id, slip.approvedBy.id, slip.refundedBy.id, slip.refundedBy.name, slip.reassigned.by], [A, MGR1, 11, 'Chan Dy', 'mgr1']);
+  assert.strictEqual(row(s.raw, 'SELECT refunded_by FROM pos_voids WHERE request_id = ?', id).refunded_by, 11);
+  assert.strictEqual((await s.call(A, 'GET', `/voids/${done.body.voidId}`)).status, 200, 'the requester can read the slip');
+  assert.strictEqual((await s.call(11, 'GET', `/voids/${done.body.voidId}`)).status, 200, 'and so can the one who paid');
+  assert.strictEqual((await s.call(B, 'GET', `/voids/${done.body.voidId}`)).status, 404);
+  // every hand-over is in the audit log, with who, from, to and the cash attestation
+  const au = audit(s.raw, 'POS_VOID_REASSIGNED');
+  assert.deepStrictEqual(au.map((x) => [x.actor_id, JSON.parse(x.detail_json).from, JSON.parse(x.detail_json).to, JSON.parse(x.detail_json).cashNotReturned]), [[HEAD, A, B, true], [MGR1, B, 11, true]]);
+  assert.strictEqual(JSON.parse(au[0].detail_json).requestedBy, A);
+  assert.strictEqual(JSON.parse(au[0].detail_json).approvedBy, MGR1);
+  // a completed refund can never be reassigned
+  assert.strictEqual((await reassign(s, MGR1, id, B)).body.code, 'NOT_APPROVED');
+  assert.strictEqual(count(s.raw, 'pos_voids', `request_id = ${id}`), 1);
+});
+
+test('reassign: an expired approval cannot be reassigned', async (t) => {
+  const s = await setup(t);
+  const sale = await s.sale(A);
+  const rq = (await s.ask(A, sale.saleId)).body.request;
+  s.raw.prepare("UPDATE pos_void_requests SET status='APPROVED', decided_by=4, decided_at=?, approval_expires_at=? WHERE request_id=?")
+    .run(new Date(Date.now() - 20 * 3600 * 1000).toISOString(), new Date(Date.now() - 3600 * 1000).toISOString(), rq.id);
+  const r = await reassign(s, MGR1, rq.id, B);
+  assert.deepStrictEqual([r.status, r.body.code], [409, 'NOT_APPROVED']);
+  assert.strictEqual(row(s.raw, 'SELECT status FROM pos_void_requests WHERE request_id = ?', rq.id).status, 'EXPIRED');
+});
+
+test('reassign, confirm, withdraw and approve at the same moment: one outcome, and the refunder is always the holder', async (t) => {
+  const s = await setup(t);
+  s.raw.exec("INSERT INTO users (user_id, username, role, cinema_id) VALUES (11,'cashD','POS_STAFF',1)");
+  for (let i = 0; i < 6; i++) {
+    const a = await s.approved(A, MGR1);
+    const id = a.request.id;
+    const [r1, r2, c] = await Promise.all([reassign(s, MGR1, id, B), reassign(s, HEAD, id, 11), s.complete(A, id)]);
+    const v = row(s.raw, 'SELECT refunded_by FROM pos_voids WHERE request_id = ?', id);
+    const q = row(s.raw, 'SELECT status, assigned_to FROM pos_void_requests WHERE request_id = ?', id);
+    if (c.status === 201) { // the requester confirmed first: nothing could be reassigned afterwards
+      assert.deepStrictEqual([v.refunded_by, q.status, r1.status, r2.status], [A, 'COMPLETED', 409, 409], `round ${i}`);
+    } else { // a reassignment won: the requester was refused, and the refund is still open for its holder
+      assert.strictEqual(c.status, 404, `round ${i}`);
+      assert.deepStrictEqual([q.status, v], ['APPROVED', undefined]);
+      assert.ok([B, 11].includes(q.assigned_to));
+      assert.strictEqual([r1, r2].filter((x) => x.status === 200).length >= 1, true);
+      assert.strictEqual((await s.complete(q.assigned_to, id)).status, 201);
+    }
+    assert.strictEqual(count(s.raw, 'pos_voids', `request_id = ${id}`), 1);
+  }
+  // withdraw against approve on a stranded request, and withdraw against confirm
+  const sale = await s.sale(A);
+  const rq = (await s.ask(A, sale.saleId)).body.request;
+  strand(s.raw);
+  const [w, ap] = await Promise.all([withdraw(s, MGR1, rq.id), s.approve(HEAD, rq.id)]);
+  const st = row(s.raw, 'SELECT status FROM pos_void_requests WHERE request_id = ?', rq.id).status;
+  assert.ok((w.status === 200 && st === 'WITHDRAWN' && ap.status === 409) || (ap.status === 200 && ['APPROVED', 'WITHDRAWN'].includes(st)), JSON.stringify([w.status, ap.status, st]));
+  if (st === 'APPROVED') assert.strictEqual((await withdraw(s, MGR1, rq.id)).status, 200); // approved first, then withdrawn
+  assert.strictEqual(row(s.raw, 'SELECT status FROM pos_void_requests WHERE request_id = ?', rq.id).status, 'WITHDRAWN');
+  assert.strictEqual(count(s.raw, 'pos_voids', `sale_id = ${sale.saleId}`), 0);
+});
+
+test('database: reassignment and withdrawal are checked by the triggers too', async (t) => {
+  const s = await setup(t);
+  s.raw.exec("INSERT INTO users (user_id, username, role, cinema_id) VALUES (11,'cashD','POS_STAFF',1)");
+  const a = await s.approved(A, MGR1);
+  const id = a.request.id;
+  const upd = (set) => `UPDATE pos_void_requests SET ${set} WHERE request_id = ${id}`;
+  const now = new Date().toISOString();
+  const give = (to, by = 4, at = now, note = "'n'") => `assigned_to=${to}, assigned_by=${by}, assigned_at='${at}', assigned_note=${note}`;
+  throwsDb(s.raw, upd(give(3)), /POS_STAFF member of this cinema/);       // another cinema's cashier
+  throwsDb(s.raw, upd(give(7)), /POS_STAFF member of this cinema/);       // not a cashier
+  throwsDb(s.raw, upd(give(4)), /void|CHECK/);                            // the approver himself
+  throwsDb(s.raw, upd(give(1)), /void|CHECK/);                            // the requester
+  throwsDb(s.raw, upd(give(2, 1)), /not allowed to reassign/);            // by a cashier
+  throwsDb(s.raw, upd(give(2, 10)), /not allowed to reassign/);           // by another cinema's manager
+  throwsDb(s.raw, upd(give(2, 4, new Date(Date.now() + 40 * 3600e3).toISOString())), /has run out/);
+  throwsDb(s.raw, upd('assigned_to = 2'), /void|CHECK/);                   // an assignment carries who, when and why
+  throwsDb(s.raw, upd("status='REVOKED', closed_by=4, closed_at='x', assigned_to=2"), /void|CHECK/); // not smuggled into another change
+  throwsDb(s.raw, `UPDATE pos_void_requests SET status = 'WITHDRAWN', closed_by = 4, closed_at = '${now}', closed_note = 'n' WHERE request_id = ${id}`, /no longer a POS_STAFF/); // the cashier is still here
+  s.raw.exec(upd(give(2)));
+  throwsDb(s.raw, upd('assigned_to = NULL, assigned_by = NULL, assigned_at = NULL, assigned_note = NULL'), /cannot be removed/);
+  throwsDb(s.raw, upd(give(2)), /nothing changed|new person/);            // the same person again
+  throwsDb(s.raw, upd('decided_by = 5'), /approval cannot change/);
+  // the reversal must be paid by the holder: not by the one who asked, not by anyone else
+  const base = row(s.raw, 'SELECT * FROM pos_void_requests WHERE request_id = ?', id);
+  const insertVoid = (by) => `INSERT INTO pos_voids (void_receipt_no, sale_id, request_id, cinema_id, refund_cents, currency, reason, requested_by, requested_at, approved_by, approved_at, refunded_by, refunded_at, void_day)
+    SELECT 'X-${by}', sale_id, ${id}, 1, 1, 'USD', '${REASON}', 1, '${base.created_at}', 4, '${base.decided_at}', ${by}, '${now}', '${shopDay(new Date(now))}' FROM pos_sales WHERE sale_id = ${base.sale_id}`;
+  const total = row(s.raw, 'SELECT total_cents FROM pos_sales WHERE sale_id = ?', base.sale_id).total_cents;
+  const ins = (by) => insertVoid(by).replace(', 1, \'USD\'', `, ${total}, 'USD'`);
+  throwsDb(s.raw, ins(1));   // the original requester, after the hand-over
+  throwsDb(s.raw, ins(11));  // a cashier it was not handed to
+  s.raw.exec(ins(2));        // the holder
+  assert.strictEqual(row(s.raw, 'SELECT status FROM pos_void_requests WHERE request_id = ?', id).status, 'COMPLETED');
+  throwsDb(s.raw, upd(give(11)), /void|CHECK|not allowed/);              // a completed refund cannot be reassigned
+  // a stranded request: only then may it be withdrawn, and only by an approver of the cinema
+  const b = await s.approved(B, MGR1);
+  const wd = (by) => `UPDATE pos_void_requests SET status='WITHDRAWN', closed_by=${by}, closed_at='${now}', closed_note='n' WHERE request_id = ${b.request.id}`;
+  strand(s.raw, B);
+  throwsDb(s.raw, wd(2), /not allowed to withdraw/);                      // the stranded cashier cannot withdraw their own
+  throwsDb(s.raw, wd(10), /not allowed to withdraw/);                     // another cinema's manager
+  s.raw.exec(wd(4));
+  throwsDb(s.raw, upd("status='APPROVED'"), /void|CHECK/);
+});
+
 test('the generated Postgres files are current', () => {
   const root = path.join(__dirname, '..', '..', 'sql');
   const read = (f) => fs.readFileSync(path.join(root, f), 'utf8').replace(/\r\n/g, '\n');
   assert.strictEqual(read('pos_phase3a.postgres.sql'), require('../pos/schema').postgresSql());
   assert.strictEqual(read('pos_phase3c_voids.postgres.sql'), require('../pos/voidSchema').postgresSql());
+  assert.strictEqual(read('pos_phase3c2_recovery.postgres.sql'), require('../pos/voidSchema').recoveryPostgresSql());
+  assert.strictEqual(read('pos_phase3c2_recovery.rollback.postgres.sql'), require('../pos/voidSchema').recoveryRollbackSql());
 });

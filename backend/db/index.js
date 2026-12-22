@@ -99,7 +99,14 @@ async function initDb() {
     await h.exec(pos.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + pos.SQLITE_TRIGGERS);
     // Phase 3C voids: after the 3A tables. Postgres uses sql/pos_phase3c_voids.postgres.sql.
     const voids = require('../pos/voidSchema');
-    await h.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + voids.SQLITE_TRIGGERS);
+    // A demo database made by the first 3C code has no recovery columns. Nothing was ever released with them, so an EMPTY
+    // void table is rebuilt; one that already holds requests is left alone (and withdraw / reassign then answer 503).
+    const hasRecovery = (await h.prepare("SELECT COUNT(*) AS n FROM pragma_table_info('pos_void_requests') WHERE name = 'assigned_to'").get()).n > 0;
+    const exists = (await h.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = 'pos_void_requests'").get()).n > 0;
+    if (exists && !hasRecovery && (await h.prepare('SELECT COUNT(*) AS n FROM pos_void_requests').get()).n === 0) {
+      await h.exec('DROP TABLE IF EXISTS pos_void_counters; DROP TABLE IF EXISTS pos_voids; DROP TABLE pos_void_requests;');
+    }
+    await h.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT', true) + voids.SQLITE_TRIGGERS);
   }
   return h;
 }

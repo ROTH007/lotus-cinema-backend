@@ -4,16 +4,28 @@
 // isolated, disposable test database (for example a Neon branch made for this check), never on the shared TEST data and
 // never on production. It refuses to start without the flag below.
 //
-//   DATABASE_URL=<isolated database> JWT_SECRET=<anything> \
-//     POS_CHECK_USER_ID=<POS_STAFF A> POS_CHECK_USER_ID_2=<POS_STAFF B, same cinema> \
-//     POS_CHECK_MANAGER_ID=<MANAGER of that cinema, or a head manager> POS_CHECK_MANAGER_ID_2=<another MANAGER or SUPERADMIN> \
-//     node pos/pgVoidPoolCheck.js --isolated-test-database
+//   TEST_DATABASE_URL=<isolated database> JWT_SECRET=<anything> \
+//     POS_CHECK_USER_ID=<POS_STAFF A> POS_CHECK_USER_ID_2=<POS_STAFF B, another cinema> \
+//     POS_CHECK_USER_ID_3=<POS_STAFF in A's cinema> POS_CHECK_USER_ID_4=<another POS_STAFF in A's cinema> \
+//     POS_CHECK_MANAGER_ID=<head MANAGER> POS_CHECK_MANAGER_ID_2=<SUPERADMIN> POS_CHECK_MANAGER_C2=<MANAGER of B's cinema> \
+//     node pos/pgVoidPoolCheck.js --isolated-test-database --expect-endpoint=<ep-... of the isolated branch>
 //
-// The POS migrations (3A and 3C) must already be applied there, and the cashiers' cinema needs an ACTIVE branch.
+// The database comes from TEST_DATABASE_URL only (DATABASE_URL is replaced by it), so the development configuration never has
+// to point at a test database. It refuses to run unless the host starts with the endpoint you name, so a wrong or production
+// URL cannot be hit by mistake. The POS migrations (3A, 3C, 3C2) must already be applied there.
 process.env.USE_POSTGRES = 'true';
 if (!process.argv.includes('--isolated-test-database')) {
   console.error('Refusing to run: pass --isolated-test-database to confirm this is a disposable database.');
   process.exit(2);
+}
+{
+  const expect = (process.argv.find((a) => a.startsWith('--expect-endpoint=')) || '').split('=')[1];
+  if (!process.env.TEST_DATABASE_URL) { console.error('Refusing to run: set TEST_DATABASE_URL.'); process.exit(2); }
+  if (!expect) { console.error('Refusing to run: pass --expect-endpoint=<ep-... of the isolated branch>.'); process.exit(2); }
+  const host = new URL(process.env.TEST_DATABASE_URL).hostname;
+  if (!host.startsWith(expect)) { console.error(`Refusing to run: TEST_DATABASE_URL points at ${host.split('.')[0]}, not ${expect}.`); process.exit(2); }
+  process.env.DATABASE_URL = process.env.TEST_DATABASE_URL;
+  console.log(`target verified: ${host.split('.')[0]}`);
 }
 const crypto = require('crypto');
 const express = require('express');
@@ -268,6 +280,98 @@ const express = require('express');
     const allTime = await rep(null, null);
     check('rollback protection: an OLD backend (sums only status = PAID) reports exactly the new net, so no refund counts as revenue', oldStyle === allTime.netCents, { oldStyle, net: allTime.netCents });
     check('and the cinema totals add up to the all-cinema total', (await rep(lo, d0, C1)).netCents + (await rep(lo, d0, await cinemaOf(B))).netCents === (await call(M1, 'GET', `/reports/summary?from=${lo}&to=${d0}`)).body.netCents); }
+
+  // ---- 15. Recovery under real concurrency: reassign, confirm, withdraw and approval expiry ----
+  const A2 = Number(process.env.POS_CHECK_USER_ID_3), A3 = Number(process.env.POS_CHECK_USER_ID_4);
+  if (A2 && A3) {
+    roles[A2] = await roleOf(A2); roles[A3] = await roleOf(A3);
+    const reassign = (who, id, to) => call(who, 'POST', `/void-requests/${id}/reassign`, { assignTo: to, note: 'Cashier went home sick', cashNotReturned: true });
+    const withdraw = (who, id) => call(who, 'POST', `/void-requests/${id}/withdraw`, { note: 'Cashier left the company' });
+    const approvedFor = async () => { const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request; await approve(M1, r.id); return { s, id: r.id }; };
+
+    // 15a. Two reassignments and the requester's own confirmation at once: at most one hand-over, never two refunds,
+    //      and the refunder on the record is always the person who held the refund at that moment.
+    let cWins = 0, rWins = 0, bad15a = 0;
+    for (let i = 0; i < 8; i++) {
+      const { s, id } = await approvedFor();
+      const [r1, r2, c] = await Promise.all([reassign(M1, id, A2), reassign(M2, id, A3), complete(A, id)]);
+      const q = await reqRow(id); const v = await pg.prepare('SELECT refunded_by FROM pos_voids WHERE request_id = ?').get(id);
+      const wins = [r1, r2].filter((x) => x.status === 200).length;
+      if (c.status === 201) { cWins++; if (!(v && Number(v.refunded_by) === A && q.status === 'COMPLETED' && wins === 0)) bad15a++; }
+      else { rWins++; if (!(wins === 1 && c.status === 404 && !v && q.status === 'APPROVED' && [A2, A3].includes(Number(q.assigned_to)))) bad15a++; else { const fin = await complete(Number(q.assigned_to), id); if (fin.status !== 201) bad15a++; } }
+      if ((await n('SELECT COUNT(*) AS n FROM pos_voids WHERE sale_id = ?', s.saleId)) > 1) bad15a++;
+    }
+    check(`reassign x2 + confirm at once (8 rounds; requester won ${cWins}, a hand-over won ${rWins}): never two refunds, refunder = holder`, bad15a === 0, { bad15a });
+
+    // 15b. A hand-over while the new holder and the old holder both try to confirm.
+    let bad15b = 0;
+    for (let i = 0; i < 6; i++) {
+      const { id } = await approvedFor();
+      const first = await reassign(M1, id, A2);
+      const [c1, c2, back] = await Promise.all([complete(A, id), complete(A2, id), reassign(M2, id, A3)]);
+      const nv = await n('SELECT COUNT(*) AS n FROM pos_voids WHERE request_id = ?', id);
+      const v = await pg.prepare('SELECT refunded_by FROM pos_voids WHERE request_id = ?').get(id);
+      if (first.status !== 200 || c1.status !== 404 || nv > 1) bad15b++;
+      else if (c2.status === 201) { if (!(v && Number(v.refunded_by) === A2 && back.status === 409)) bad15b++; }
+      else if (!(nv === 0 && back.status === 200)) bad15b++;
+      if (nv === 0) { const q = await reqRow(id); if ((await complete(Number(q.assigned_to), id)).status !== 201) bad15b++; }
+    }
+    check('old holder, new holder and a second hand-over at once (6 rounds): only the current holder can pay, once', bad15b === 0, { bad15b });
+
+    // 15c. Approval expiry racing a confirmation and a hand-over. The approval is built (PENDING -> APPROVED) to end ~1.5 s from now.
+    let bad15c = 0, lateSeen = 0, paid = 0;
+    for (let i = 0; i < 5; i++) {
+      const s = await mkSale(A); const r = (await ask(A, s.saleId)).body.request;
+      const ends = Date.now() + 1500;
+      await pg.prepare("UPDATE pos_void_requests SET status='APPROVED', decided_by=?, decided_at=?, approval_expires_at=? WHERE request_id=?").run(M1, new Date(Date.now() - 3600e3).toISOString(), new Date(ends).toISOString(), r.id);
+      await new Promise((x) => setTimeout(x, Math.max(0, ends - Date.now() - 60)));
+      const burst = await Promise.all([complete(A, r.id), complete(A, r.id), reassign(M1, r.id, A2), reassign(M2, r.id, A3), complete(A2, r.id), complete(A3, r.id)]);
+      const q = await reqRow(r.id); const v = await pg.prepare('SELECT refunded_at, refunded_by FROM pos_voids WHERE request_id = ?').get(r.id);
+      const sale = await saleRow(s.saleId);
+      const nv = await n('SELECT COUNT(*) AS n FROM pos_voids WHERE request_id = ?', r.id);
+      if (nv > 1 || (nv === 1) !== (sale.status === 'VOIDED') || (nv === 1) !== (q.status === 'COMPLETED')) bad15c++;
+      else if (v) { paid++; if (!(v.refunded_at <= q.approval_expires_at)) bad15c++; const holder = Number(q.assigned_to || q.requested_by); if (Number(v.refunded_by) !== holder) bad15c++; }
+      else { lateSeen++; if (!['EXPIRED', 'APPROVED'].includes(q.status)) bad15c++; if (q.status === 'APPROVED') { await new Promise((x) => setTimeout(x, 300)); await complete(A, r.id); if ((await reqRow(r.id)).status !== 'EXPIRED' && (await reqRow(r.id)).status !== 'COMPLETED') bad15c++; } }
+      void burst;
+    }
+    check(`approval expiry vs confirm vs hand-over (5 rounds; paid in time ${paid}, expired ${lateSeen}): never a refund after the window, never two`, bad15c === 0, { bad15c });
+    check('...expiry is audited once per expired request', (await n("SELECT COUNT(*) AS n FROM (SELECT entity_id, COUNT(*) c FROM audit_log WHERE action = 'POS_VOID_EXPIRED' GROUP BY entity_id HAVING COUNT(*) > 1) d")) === 0);
+
+    // 15d. A stranded cashier's request: withdraw and approve at once. Withdraw first, or approve then withdraw: always WITHDRAWN at the end.
+    const origRole = await pg.prepare('SELECT role, cinema_id FROM users WHERE user_id = ?').get(A3);
+    let bad15d = 0, order = { withdrawFirst: 0, approveFirst: 0 };
+    try {
+      for (let i = 0; i < 6; i++) {
+        const s = await mkSale(A3); const r = (await ask(A3, s.saleId)).body.request;
+        await pg.prepare("UPDATE users SET role = 'CUSTOMER', cinema_id = NULL WHERE user_id = ?").run(A3);
+        const [w, ap] = await Promise.all([withdraw(M1, r.id), approve(M2, r.id)]);
+        if (w.status === 200 && ap.status === 409) order.withdrawFirst++; else if (w.status === 200 && ap.status === 200) order.approveFirst++; else bad15d++;
+        if ((await reqRow(r.id)).status !== 'WITHDRAWN' || (await saleRow(s.saleId)).status !== 'PAID') bad15d++;
+        await pg.prepare('UPDATE users SET role = ?, cinema_id = ? WHERE user_id = ?').run(origRole.role, origRole.cinema_id, A3);
+      }
+    } finally { await pg.prepare('UPDATE users SET role = ?, cinema_id = ? WHERE user_id = ?').run(origRole.role, origRole.cinema_id, A3); }
+    check(`withdraw vs approve on a stranded request (6 rounds: ${JSON.stringify(order)}): always WITHDRAWN, sale PAID, nothing paid`, bad15d === 0, { bad15d });
+
+    // 15e. Audit, preservation and the cross-cinema walls, on the real database.
+    const { s: sx, id: ix } = await approvedFor();
+    check('cross-cinema: a reassignment to the other cinema\'s cashier is refused (400), and so is a stranger\'s manager (404)',
+      (await reassign(M1, ix, B)).status === 400 && (MX ? (await reassign(MX, ix, A2)).status === 404 : true));
+    const bypass = await tryDb(() => pg.prepare('UPDATE pos_void_requests SET assigned_to = ?, assigned_by = ?, assigned_at = ?, assigned_note = ? WHERE request_id = ?').run(B, M1, new Date().toISOString(), 'n', ix));
+    check('cross-cinema at the database: the trigger refuses it too', !!bypass && /POS_STAFF member of this cinema/.test(bypass), bypass);
+    check('reassign without the cash attestation is refused (400)', (await call(M1, 'POST', `/void-requests/${ix}/reassign`, { assignTo: A2, note: 'Cashier went home sick' })).body.code === 'CASH_STATUS_UNCERTAIN');
+    const ok = await reassign(M1, ix, A2);
+    const q = await reqRow(ix);
+    check('reassign: requester and approver stay on the record', ok.status === 200 && Number(q.requested_by) === A && Number(q.decided_by) === M1 && Number(q.assigned_to) === A2 && Number(q.assigned_by) === M1);
+    check('...audit row with from, to and the attestation', (await n("SELECT COUNT(*) AS n FROM audit_log WHERE action = 'POS_VOID_REASSIGNED' AND entity_id = ?", sx.saleId)) === 1);
+    const done = await complete(A2, ix);
+    check('the new holder confirms (201); the slip shows the hand-over', done.status === 201 && done.body.void.reassigned && done.body.void.refundedBy.id === A2 && done.body.void.requestedBy.id === A);
+    check('a completed refund cannot be reassigned (409) or withdrawn (409)', (await reassign(M1, ix, A3)).status === 409 && (await withdraw(M1, ix)).status === 409);
+    const recErr = await tryDb(() => pg.prepare("UPDATE pos_void_requests SET assigned_to = ?, assigned_by = ?, assigned_at = ?, assigned_note = 'n' WHERE request_id = ?").run(A3, M1, new Date().toISOString(), ix));
+    check('...and the database refuses it too', !!recErr, recErr);
+    check('final integrity: every void has a COMPLETED request and a VOIDED sale; no open request is duplicated',
+      (await n("SELECT COUNT(*) AS n FROM pos_voids v JOIN pos_void_requests r ON r.request_id = v.request_id JOIN pos_sales s ON s.sale_id = v.sale_id WHERE r.status <> 'COMPLETED' OR s.status <> 'VOIDED' OR v.refunded_by <> COALESCE(r.assigned_to, r.requested_by)")) === 0 &&
+      (await n("SELECT COUNT(*) AS n FROM (SELECT sale_id FROM pos_void_requests WHERE status IN ('PENDING','APPROVED') GROUP BY sale_id HAVING COUNT(*) > 1) d")) === 0);
+  } else console.log('SKIP recovery concurrency (set POS_CHECK_USER_ID_3 and _4: two more POS_STAFF in the first cashier\'s cinema)');
 
   server.close();
   console.log(failed ? `\n${failed} check(s) FAILED` : '\nall checks passed');

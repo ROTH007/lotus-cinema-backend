@@ -23,19 +23,33 @@ const requestView = (r) => ({
   closedAt: r.closed_at || null,
   closedNote: r.closed_note || null,
   completedAt: r.completed_at || null,
+  // recovery: who must hand the cash back now (the requester unless the refund was reassigned), and whether they still can
+  assignedTo: r.assigned_to == null ? null : { id: Number(r.assigned_to), name: r.assignee_name },
+  assignedBy: r.assigned_by == null ? null : { id: Number(r.assigned_by), name: r.assigner_name },
+  assignedAt: r.assigned_at || null,
+  assignedNote: r.assigned_note || null,
+  refunder: { id: Number(r.assigned_to == null ? r.requested_by : r.assigned_to), name: r.assigned_to == null ? r.requester_name : r.assignee_name },
+  requesterActive: Number(r.requester_active) > 0,
+  refunderActive: Number(r.refunder_active) > 0,
   voidId: idOrNull(r.void_id),
   voidReceiptNo: r.void_receipt_no || null,
 });
 
 const REQUEST_SQL = `SELECT r.request_id, r.sale_id, r.cinema_id, r.requested_by, r.reason, r.status, r.created_at, r.decided_by, r.decided_at,
   r.decision_note, r.approval_expires_at, r.closed_by, r.closed_at, r.closed_note, r.completed_at,
+  r.assigned_to, r.assigned_by, r.assigned_at, r.assigned_note,
   s.receipt_no, s.total_cents, ${NAME('ru')} AS requester_name, ${NAME('du')} AS decider_name, ${NAME('cu')} AS closer_name,
+  ${NAME('au')} AS assignee_name, ${NAME('bu')} AS assigner_name,
+  CASE WHEN ru.role = 'POS_STAFF' AND ru.cinema_id = r.cinema_id THEN 1 ELSE 0 END AS requester_active,
+  CASE WHEN COALESCE(au.role, ru.role) = 'POS_STAFF' AND COALESCE(au.cinema_id, ru.cinema_id) = r.cinema_id THEN 1 ELSE 0 END AS refunder_active,
   v.void_id, v.void_receipt_no
   FROM pos_void_requests r
   JOIN pos_sales s ON s.sale_id = r.sale_id
   JOIN users ru ON ru.user_id = r.requested_by
   LEFT JOIN users du ON du.user_id = r.decided_by
   LEFT JOIN users cu ON cu.user_id = r.closed_by
+  LEFT JOIN users au ON au.user_id = r.assigned_to
+  LEFT JOIN users bu ON bu.user_id = r.assigned_by
   LEFT JOIN pos_voids v ON v.request_id = r.request_id`;
 
 const latestRequest = async (db, saleId) => {
@@ -46,8 +60,11 @@ const latestRequest = async (db, saleId) => {
 const VOID_SQL = `SELECT v.void_id, v.void_receipt_no, v.sale_id, v.request_id, v.cinema_id, v.refund_cents, v.currency, v.reason,
   v.requested_by, v.requested_at, v.approved_by, v.approved_at, v.refunded_by, v.refunded_at, v.void_day,
   s.receipt_no AS sale_receipt_no, s.created_at AS sale_at, s.total_cents, s.cashier_id,
+  q.assigned_to, q.assigned_at, q.assigned_note, ${NAME('bu')} AS assigner_name,
   ${NAME('cu')} AS cashier_name, ${NAME('ru')} AS requester_name, ${NAME('au')} AS approver_name, ${NAME('fu')} AS refunder_name
   FROM pos_voids v
+  JOIN pos_void_requests q ON q.request_id = v.request_id
+  LEFT JOIN users bu ON bu.user_id = q.assigned_by
   JOIN pos_sales s ON s.sale_id = v.sale_id
   JOIN users cu ON cu.user_id = s.cashier_id
   JOIN users ru ON ru.user_id = v.requested_by
@@ -78,6 +95,8 @@ async function voidSlip(db, v) {
     approvedAt: v.approved_at,
     refundedBy: { id: Number(v.refunded_by), name: v.refunder_name },
     refundedAt: v.refunded_at,
+    // set only when the refund was handed to someone other than the requester
+    reassigned: v.assigned_to == null ? null : { by: v.assigner_name, at: v.assigned_at, note: v.assigned_note },
     voidDay: v.void_day,
     items: lines.map((l) => ({
       itemId: Number(l.item_id),
