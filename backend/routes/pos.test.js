@@ -250,22 +250,20 @@ test('history filters: day range, receipt search, paging, bad dates', async (t) 
   assert.strictEqual((await call(HEAD, 'GET', '/sales?from=yesterday')).status, 400);
 });
 
-test('reports: managers by scope, superadmin everything, POS_STAFF none; voided sales never count', async (t) => {
+test('reports: managers by scope, superadmin everything, POS_STAFF none (voids are covered in posVoid.test.js)', async (t) => {
   const { call, raw } = await setup(t);
   await call(A, 'POST', '/sales', order()); // 1125
   await call(B, 'POST', '/sales', order({ items: [{ itemId: 3, qty: 1 }], tenderedCents: 800 })); // 799
   await call(C, 'POST', '/sales', order()); // 1125, other cinema
   const m = (await call(MGR1, 'GET', '/reports/summary')).body;
-  assert.deepStrictEqual([m.salesCount, m.totalCents], [2, 1924]);
-  assert.deepStrictEqual(m.byCashier.map((x) => [x.username, x.totalCents]), [['cashA', 1125], ['cashB', 799]]);
-  assert.deepStrictEqual(m.byItem.map((x) => [x.name, x.quantity, x.totalCents]), [['Popcorn', 2, 900], ['Combo', 1, 799], ['Cola', 1, 225]]);
+  assert.deepStrictEqual([m.salesCount, m.grossCents, m.voidCents, m.netCents], [2, 1924, 0, 1924]);
+  assert.deepStrictEqual(m.byCashier.map((x) => [x.username, x.netCents]), [['cashA', 1125], ['cashB', 799]]);
+  assert.deepStrictEqual(m.byItem.map((x) => [x.name, x.soldQuantity, x.netCents]), [['Popcorn', 2, 900], ['Combo', 1, 799], ['Cola', 1, 225]]);
   assert.strictEqual(m.byDay.length, 1);
-  assert.strictEqual((await call(HEAD, 'GET', '/reports/summary')).body.totalCents, 3049);
-  assert.strictEqual((await call(SUPER, 'GET', '/reports/summary?cinemaId=2')).body.totalCents, 1125);
+  assert.strictEqual((await call(HEAD, 'GET', '/reports/summary')).body.netCents, 3049);
+  assert.strictEqual((await call(SUPER, 'GET', '/reports/summary?cinemaId=2')).body.netCents, 1125);
   assert.strictEqual((await call(MGR1, 'GET', '/reports/summary?cinemaId=2')).status, 403);
   assert.strictEqual((await call(A, 'GET', '/reports/summary')).status, 403);
-  raw.exec("DROP TRIGGER pos_sales_no_update; UPDATE pos_sales SET status = 'VOIDED' WHERE sale_id = 1");
-  assert.strictEqual((await call(MGR1, 'GET', '/reports/summary')).body.totalCents, 799);
 });
 
 test('menu: prices in cents, only available items, who may open it', async (t) => {

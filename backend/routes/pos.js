@@ -12,10 +12,12 @@
 const crypto = require('crypto');
 const express = require('express');
 const { getDb } = require('../db');
-const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
+const { bad, gate, scopeWhere, checkCinemaQuery, dayFilter } = require('../pos/access');
+const { buildReport } = require('../pos/report');
+const { latestRequest, voidOfSale } = require('../pos/voidData');
 const { asyncRouter } = require('../utils/asyncHandler');
-const { isUniqueViolation } = require('../utils/dbErrors');
+const { isUniqueViolation, isMissingTable } = require('../utils/dbErrors');
 const { rateLimit } = require('../utils/rateLimit');
 const { todayPhnomPenh } = require('../utils/pricing');
 const { closedCinemas, cinemaClosedCode, branchesByCinema } = require('../utils/showtimeBranch');
@@ -24,11 +26,9 @@ const { auditUser } = require('../utils/audit');
 const router = asyncRouter(express.Router());
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_LINES = 30;
 const MAX_QTY = 99;
 const MAX_CENTS = 100_000_000; // $1,000,000: a typo guard, not a business rule
-const bad = (res, status, code, error, extra) => res.status(status).json({ error, code, ...extra });
 const closedReply = (res, code) =>
   bad(res, 409, code, code === 'BRANCH_TEMP_CLOSED' ? 'This branch is temporarily closed. No new sales.' : 'This branch is not open. No new sales.');
 
@@ -40,29 +40,6 @@ class BranchClosed extends Error {
   }
 }
 
-// Role and cinema from the database. A POS_STAFF without a cinema is refused. Any database problem denies (fail closed).
-// req.pos = { userId, role, cinemaId }: cinemaId is the cashier's or branch manager's cinema, null for a head manager or SUPERADMIN.
-function posAccess(...allowed) {
-  return async function posGate(req, res, next) {
-    const id = req.user && req.user.id;
-    if (!Number.isInteger(id) || id <= 0) return res.status(401).json({ error: 'Not logged in' });
-    let row;
-    try {
-      row = await getDb().prepare('SELECT role, cinema_id FROM users WHERE user_id = ?').get(id);
-    } catch {
-      return res.status(503).json({ error: 'Could not check your access. Please try again.' });
-    }
-    if (!row) return res.status(401).json({ error: 'Not logged in' });
-    if (!allowed.includes(row.role)) return res.status(403).json({ error: 'Not allowed for your role.' });
-    const cinemaId = row.role !== ROLES.SUPERADMIN && row.cinema_id != null ? Number(row.cinema_id) : null;
-    if (row.role === ROLES.POS_STAFF && cinemaId === null)
-      return bad(res, 403, 'NO_CINEMA', 'This till account has no cinema yet. Ask a Superadmin to assign one.');
-    req.pos = { userId: id, role: row.role, cinemaId };
-    next();
-  };
-}
-
-const gate = (...roles) => [auth, posAccess(...roles)];
 const cents = (price) => Math.round(Number(price) * 100);
 
 // The same order must always give the same hash, whatever the order of its lines.
@@ -73,47 +50,6 @@ const orderHash = (items, tenderedCents) =>
     .digest('hex');
 
 // ---------- reading sales ----------
-
-// WHERE parts for "which sales may this user see, and which did they ask for".
-// A cashier sees only their own sales; a branch manager their cinema's; a head manager or SUPERADMIN any (or one by ?cinemaId).
-function scopeWhere(req, alias = 's') {
-  const w = [];
-  const p = [];
-  const { role, cinemaId, userId } = req.pos;
-  if (cinemaId !== null) {
-    w.push(`${alias}.cinema_id = ?`);
-    p.push(cinemaId);
-  } else if (req.query.cinemaId !== undefined) {
-    w.push(`${alias}.cinema_id = ?`);
-    p.push(Number(req.query.cinemaId));
-  }
-  if (role === ROLES.POS_STAFF) {
-    w.push(`${alias}.cashier_id = ?`);
-    p.push(userId);
-  }
-  return { w, p };
-}
-
-// A branch manager who names another cinema is told so, rather than silently shown their own.
-function checkCinemaQuery(req, res) {
-  const q = req.query.cinemaId;
-  if (q === undefined) return true;
-  const n = Number(q);
-  if (!Number.isInteger(n) || n <= 0) return bad(res, 400, 'BAD_CINEMA', 'cinemaId must be a cinema id') && false;
-  if (req.pos.cinemaId !== null && n !== req.pos.cinemaId) return bad(res, 403, 'OTHER_CINEMA', 'This belongs to another cinema.') && false;
-  return true;
-}
-
-function dayFilter(req, res, w, p, alias = 's') {
-  for (const [key, op] of [['from', '>='], ['to', '<=']]) {
-    const v = req.query[key];
-    if (v === undefined) continue;
-    if (!DAY.test(String(v))) return bad(res, 400, 'BAD_DATE', `${key} must be YYYY-MM-DD`) && false;
-    w.push(`${alias}.sale_day ${op} ?`);
-    p.push(String(v));
-  }
-  return true;
-}
 
 const saleHead = (r) => ({
   saleId: Number(r.sale_id),
@@ -127,10 +63,21 @@ const saleHead = (r) => ({
   changeCents: Number(r.change_cents),
   status: r.status,
   createdAt: r.created_at,
+  voidStatus: r.void_status, // NONE | PENDING_APPROVAL | AWAITING_REFUND | VOIDED
+  voidRequestId: r.void_request_id == null ? null : Number(r.void_request_id),
 });
 
+// The latest void request of the sale decides what the till shows: waiting for a manager, or waiting for the cash refund.
+// A sale is VOIDED only once its reversal exists (the database flips status when the reversal is inserted).
+const LATEST_REQUEST = (col) => `(SELECT r.${col} FROM pos_void_requests r WHERE r.sale_id = s.sale_id ORDER BY r.request_id DESC LIMIT 1)`;
+const VOID_STATUS_SQL = `CASE WHEN s.status = 'VOIDED' THEN 'VOIDED'
+  WHEN ${LATEST_REQUEST('status')} = 'PENDING' THEN 'PENDING_APPROVAL'
+  WHEN ${LATEST_REQUEST('status')} = 'APPROVED' THEN 'AWAITING_REFUND' ELSE 'NONE' END`;
+const VOID_STATUSES = ['NONE', 'PENDING_APPROVAL', 'AWAITING_REFUND', 'VOIDED'];
+
 const HEAD_SQL = `SELECT s.sale_id, s.receipt_no, s.cinema_id, s.currency, s.payment_method, s.total_cents, s.tendered_cents,
-  s.change_cents, s.status, s.created_at, COALESCE(NULLIF(u.full_name, ''), u.username) AS cashier_name
+  s.change_cents, s.status, s.created_at, COALESCE(NULLIF(u.full_name, ''), u.username) AS cashier_name,
+  ${VOID_STATUS_SQL} AS void_status, ${LATEST_REQUEST('request_id')} AS void_request_id
   FROM pos_sales s JOIN users u ON u.user_id = s.cashier_id`;
 
 async function loadReceipt(db, saleRow) {
@@ -141,6 +88,8 @@ async function loadReceipt(db, saleRow) {
   return {
     ...saleHead(saleRow),
     branchName: branch ? branch.name : null,
+    voidRequest: await latestRequest(db, saleRow.sale_id), // the reason and any manager's note, for the till
+    void: saleRow.void_status === 'VOIDED' ? await voidOfSale(db, saleRow.sale_id) : null, // the reversal, as printed on the void slip
     items: lines.map((l) => ({
       itemId: Number(l.item_id),
       name: l.name_snapshot,
@@ -291,6 +240,11 @@ router.get('/sales', ...gate(ROLES.POS_STAFF, ROLES.MANAGER, ROLES.SUPERADMIN), 
     w.push('s.receipt_no LIKE ?');
     p.push(`%${q.slice(0, 40)}%`);
   }
+  if (req.query.voidStatus !== undefined) {
+    if (!VOID_STATUSES.includes(req.query.voidStatus)) return bad(res, 400, 'BAD_VOID_STATUS', `voidStatus must be one of ${VOID_STATUSES.join(', ')}`);
+    w.push(`(${VOID_STATUS_SQL}) = ?`);
+    p.push(req.query.voidStatus);
+  }
   const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 50, 1), 200);
   const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
   const where = w.length ? ` WHERE ${w.join(' AND ')}` : '';
@@ -313,26 +267,15 @@ router.get('/sales/:id', ...gate(ROLES.POS_STAFF, ROLES.MANAGER, ROLES.SUPERADMI
 router.get('/reports/summary', ...gate(ROLES.MANAGER, ROLES.SUPERADMIN), async (req, res) => {
   if (!checkCinemaQuery(req, res)) return;
   const { w, p } = scopeWhere(req);
-  if (!dayFilter(req, res, w, p)) return;
-  w.push("s.status = 'PAID'");
-  const where = ` WHERE ${w.join(' AND ')}`;
-  const db = getDb();
-  const [totals, byDay, byItem, byCashier] = await Promise.all([
-    db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(s.total_cents), 0) AS cents FROM pos_sales s${where}`).get(...p),
-    db.prepare(`SELECT s.sale_day AS day, COUNT(*) AS n, SUM(s.total_cents) AS cents FROM pos_sales s${where} GROUP BY s.sale_day ORDER BY s.sale_day`).all(...p),
-    db.prepare(`SELECT i.item_id, MAX(i.name_snapshot) AS name, SUM(i.quantity) AS qty, SUM(i.line_cents) AS cents
-                FROM pos_sale_items i JOIN pos_sales s ON s.sale_id = i.sale_id${where} GROUP BY i.item_id ORDER BY SUM(i.line_cents) DESC LIMIT 50`).all(...p),
-    db.prepare(`SELECT u.user_id, u.username, COUNT(*) AS n, SUM(s.total_cents) AS cents FROM pos_sales s JOIN users u ON u.user_id = s.cashier_id${where}
-                GROUP BY u.user_id, u.username ORDER BY SUM(s.total_cents) DESC`).all(...p),
-  ]);
-  res.json({
-    currency: 'USD',
-    salesCount: Number(totals.n),
-    totalCents: Number(totals.cents),
-    byDay: byDay.map((r) => ({ day: r.day, sales: Number(r.n), totalCents: Number(r.cents) })),
-    byItem: byItem.map((r) => ({ itemId: Number(r.item_id), name: r.name, quantity: Number(r.qty), totalCents: Number(r.cents) })),
-    byCashier: byCashier.map((r) => ({ userId: Number(r.user_id), username: r.username, sales: Number(r.n), totalCents: Number(r.cents) })),
-  });
+  if (!dayFilter(req, res, w, p)) return; // validates from/to; the report builds its own filters from the same values
+  const cinemaId = req.pos.cinemaId !== null ? req.pos.cinemaId : req.query.cinemaId !== undefined ? Number(req.query.cinemaId) : null;
+  res.json(await buildReport(getDb(), { cinemaId, from: req.query.from || null, to: req.query.to || null }));
+});
+
+// The void tables come from sql/pos_phase3c_voids.postgres.sql: until it is run, the sale list says so instead of a bare 500.
+router.use((err, req, res, next) => {
+  if (isMissingTable(err) && /pos_void/.test(String(err.message))) return res.status(503).json({ error: 'POS voids are not set up on this database yet. Run the POS void SQL first.', code: 'VOIDS_NOT_SET_UP' });
+  return next(err);
 });
 
 module.exports = router;

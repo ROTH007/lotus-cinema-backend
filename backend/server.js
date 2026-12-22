@@ -32,7 +32,7 @@ app.use('/api/branches', require('./routes/branches'));
 // and the POS module is never loaded, so nothing else about the Oracle setup changes.
 app.use('/api/pos', USE_ORACLE
   ? (req, res) => res.status(501).json({ error: 'The till is not available on this database.', code: 'POS_NOT_SUPPORTED' })
-  : require('./routes/pos'));
+  : [require('./routes/pos'), require('./routes/posVoid')]);
 app.use('/api/users', require('./routes/users')); // SUPERADMIN: limit a manager to one cinema
 app.use('/api', require('./routes/branchClosure')); // closure requests: /api/branches/:id/closure-requests, /api/branch-closure-requests
 

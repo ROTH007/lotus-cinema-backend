@@ -97,6 +97,9 @@ async function initDb() {
     // Phase 3A POS tables (after the kiosk block: they write to its audit_log). Postgres uses sql/pos_phase3a.postgres.sql.
     const pos = require('../pos/schema');
     await h.exec(pos.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + pos.SQLITE_TRIGGERS);
+    // Phase 3C voids: after the 3A tables. Postgres uses sql/pos_phase3c_voids.postgres.sql.
+    const voids = require('../pos/voidSchema');
+    await h.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + voids.SQLITE_TRIGGERS);
   }
   return h;
 }

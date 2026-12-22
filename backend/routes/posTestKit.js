@@ -1,8 +1,9 @@
 // Shared fixture for the POS tests: an in-memory SQLite database with the real POS schema and a few users, items and branches.
 // Users: 1,2 tills at cinema 1; 3 till at cinema 2; 4 branch manager of cinema 1; 5 head manager; 6 superadmin; 7 customer;
-// 8 till with no cinema; 9 ticket staff.
+// 8 till with no cinema; 9 ticket staff; 10 branch manager of cinema 2.
 const Database = require('better-sqlite3');
 const { tables, SQLITE_TRIGGERS } = require('../pos/schema');
+const voids = require('../pos/voidSchema');
 const kioskTriggers = require('../kiosk/schema').SQLITE_TRIGGERS;
 
 // Same BEGIN / COMMIT wrapper as db/index.js asyncWrap, over a raw better-sqlite3 handle.
@@ -42,7 +43,7 @@ function freshDb(hook) {
     CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER REFERENCES cinemas(cinema_id), full_name TEXT);
     INSERT INTO users (user_id, username, role, cinema_id) VALUES (1,'cashA','POS_STAFF',1),(2,'cashB','POS_STAFF',1),(3,'cashC','POS_STAFF',2),
       (4,'mgr1','MANAGER',1),(5,'head','MANAGER',NULL),(6,'boss','SUPERADMIN',NULL),(7,'cust','CUSTOMER',NULL),
-      (8,'nocin','POS_STAFF',NULL),(9,'ticket','TICKET_STAFF',NULL);
+      (8,'nocin','POS_STAFF',NULL),(9,'ticket','TICKET_STAFF',NULL),(10,'mgr2','MANAGER',2);
     UPDATE users SET full_name = 'Sok Dara' WHERE user_id = 1;
     CREATE TABLE concessions (item_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, category TEXT, item_size TEXT, price REAL,
       image_url TEXT, description TEXT, available INTEGER DEFAULT 1);
@@ -55,6 +56,7 @@ function freshDb(hook) {
       entity_id INTEGER, severity TEXT DEFAULT 'INFO', detail_json TEXT, ip TEXT, created_at TEXT);
   `);
   raw.exec(tables('INTEGER PRIMARY KEY AUTOINCREMENT') + SQLITE_TRIGGERS + kioskTriggers);
+  raw.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + voids.SQLITE_TRIGGERS);
   return wrap(raw, hook);
 }
 
