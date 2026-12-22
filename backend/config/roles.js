@@ -4,6 +4,7 @@ const ROLES = Object.freeze({
   CUSTOMER: 'CUSTOMER',
   MANAGER: 'MANAGER',
   TICKET_STAFF: 'TICKET_STAFF',
+  POS_STAFF: 'POS_STAFF', // food & beverage till; always tied to one cinema (users.cinema_id)
   SUPERADMIN: 'SUPERADMIN',
 });
 

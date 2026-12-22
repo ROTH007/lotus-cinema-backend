@@ -28,6 +28,11 @@ app.use('/api/images', require('./routes/images'));
 app.use('/api/coupons', require('./routes/coupons'));
 app.use('/api/offers', require('./routes/offers'));
 app.use('/api/branches', require('./routes/branches'));
+// Food & beverage till (POS_STAFF), sales history and reports. Postgres and SQLite only: on Oracle the route answers 501
+// and the POS module is never loaded, so nothing else about the Oracle setup changes.
+app.use('/api/pos', USE_ORACLE
+  ? (req, res) => res.status(501).json({ error: 'The till is not available on this database.', code: 'POS_NOT_SUPPORTED' })
+  : require('./routes/pos'));
 app.use('/api/users', require('./routes/users')); // SUPERADMIN: limit a manager to one cinema
 app.use('/api', require('./routes/branchClosure')); // closure requests: /api/branches/:id/closure-requests, /api/branch-closure-requests
 

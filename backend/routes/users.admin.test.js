@@ -16,8 +16,9 @@ function testDb() {
     CREATE TABLE users (user_id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, email TEXT, password_hash TEXT, role TEXT,
       full_name TEXT, phone TEXT, cinema_id INTEGER);
     INSERT INTO users (user_id, username, email, role) VALUES (1,'head','h@x','MANAGER'), (2,'m1','m1@x','MANAGER'),
-      (4,'boss','b@x','SUPERADMIN'), (5,'cust','c@x','CUSTOMER'), (9,'staff','s@x','TICKET_STAFF');
+      (4,'boss','b@x','SUPERADMIN'), (5,'cust','c@x','CUSTOMER'), (9,'staff','s@x','TICKET_STAFF'), (10,'till','t@x','POS_STAFF');
     UPDATE users SET cinema_id = 1 WHERE user_id = 2;
+    UPDATE users SET cinema_id = 2 WHERE user_id = 10;
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     INSERT INTO cinemas VALUES (1, 'One'), (2, 'Two');
   `);
@@ -84,8 +85,37 @@ test('role: SUPERADMIN accounts are locked, your own role is locked, SUPERADMIN 
   assert.strictEqual((await call(t, 'PUT', '/4/role', { role: 'CUSTOMER' }, 1)).status, 403); // not a SUPERADMIN
 });
 
-test('staff list: manager, ticket staff and superadmin accounts only', async (t) => {
+test('staff list: manager, ticket staff, till and superadmin accounts only', async (t) => {
   const r = await call(t, 'GET', '/staff');
   assert.strictEqual(r.status, 200);
-  assert.deepStrictEqual(r.body.users.map((u) => u.role).sort(), ['MANAGER', 'MANAGER', 'SUPERADMIN', 'TICKET_STAFF']);
+  assert.deepStrictEqual(r.body.users.map((u) => u.role).sort(), ['MANAGER', 'MANAGER', 'POS_STAFF', 'SUPERADMIN', 'TICKET_STAFF']);
+});
+
+test('POS_STAFF: a cinema is required, and must exist', async (t) => {
+  const till = { ...NEW, username: 'till1', email: 't1@x', role: 'POS_STAFF' };
+  assert.strictEqual((await call(t, 'POST', '/', { ...till, cinemaId: undefined })).status, 400);
+  assert.strictEqual((await call(t, 'POST', '/', { ...till, cinemaId: null })).status, 400);
+  assert.strictEqual((await call(t, 'POST', '/', { ...till, cinemaId: 99 })).status, 400);
+  assert.strictEqual((await call(t, 'POST', '/', { ...till, cinemaId: 2 })).status, 201);
+});
+
+test('POS_STAFF: moving an account to it needs a cinema; moving off it clears the cinema', async (t) => {
+  assert.strictEqual((await call(t, 'PUT', '/5/role', { role: 'POS_STAFF' })).status, 400);
+  const moved = await call(t, 'PUT', '/5/role', { role: 'POS_STAFF', cinemaId: 1 });
+  assert.deepStrictEqual([moved.status, moved.body.cinemaId], [200, 1]);
+  assert.strictEqual((await call(t, 'PUT', '/10/role', { role: 'POS_STAFF', cinemaId: 1 })).body.cinemaId, 1); // till to another cinema
+  assert.strictEqual((await call(t, 'PUT', '/10/role', { role: 'CUSTOMER' })).body.cinemaId, null);
+  assert.strictEqual((await call(t, 'PUT', '/10/role', { role: 'TICKET_STAFF', cinemaId: 1 })).status, 400); // ticket staff has no cinema
+});
+
+test('POS_STAFF accounts are refused on an Oracle database (the till is not built for it); other roles are unaffected', async (t) => {
+  const dbModule = require('../db');
+  dbModule.USE_ORACLE = true;
+  t.after(() => { delete dbModule.USE_ORACLE; });
+  const make = await call(t, 'POST', '/', { ...NEW, username: 'till9', email: 't9@x', role: 'POS_STAFF', cinemaId: 2 });
+  assert.deepStrictEqual([make.status, make.body.code], [400, 'POS_NOT_SUPPORTED']);
+  const move = await call(t, 'PUT', '/5/role', { role: 'POS_STAFF', cinemaId: 1 });
+  assert.deepStrictEqual([move.status, move.body.code], [400, 'POS_NOT_SUPPORTED']);
+  assert.strictEqual((await call(t, 'POST', '/', NEW)).status, 201); // a manager is still fine
+  assert.strictEqual((await call(t, 'PUT', '/5/role', { role: 'TICKET_STAFF' })).status, 200);
 });

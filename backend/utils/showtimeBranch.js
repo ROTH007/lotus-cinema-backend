@@ -77,6 +77,34 @@ async function closedCinemas(db) {
   return state;
 }
 
+// Is this one cinema closed to new sales right now? null = open, else BRANCH_TEMP_CLOSED / BRANCH_INACTIVE (same rule as
+// closedCinemas: an open branch wins, then a temporarily closed one). A cinema with no branch row stays open.
+// Call it once outside a transaction with no options: it learns whether branches.status exists (the SQLite demo has none).
+// Inside a Postgres transaction call it with { hasStatus, lock: true }: the branch rows are read FOR SHARE, so a closure
+// being approved at the same moment either is seen by this sale or waits until the sale commits.
+async function cinemaClosedCode(db, cinemaId, { hasStatus, lock = false } = {}) {
+  let rows;
+  if (hasStatus === undefined) {
+    try {
+      rows = await db.prepare('SELECT is_active, status FROM branches WHERE cinema_id = ?').all(cinemaId);
+      hasStatus = true;
+    } catch (e) {
+      if (!isMissingColumn(e) && !isMissingTable(e)) throw e;
+      if (isMissingTable(e)) return { code: null, hasStatus: null }; // null: no branches table, nothing to check later either
+      rows = await db.prepare('SELECT is_active FROM branches WHERE cinema_id = ?').all(cinemaId);
+      hasStatus = false;
+    }
+  } else if (hasStatus === null) {
+    return { code: null, hasStatus: null };
+  } else {
+    rows = await db.prepare(`SELECT is_active${hasStatus ? ', status' : ''} FROM branches WHERE cinema_id = ?${lock ? ' FOR SHARE' : ''}`).all(cinemaId);
+  }
+  const open = (r) => Number(r.is_active) === 1 && (!hasStatus || r.status === undefined || r.status === null || r.status === 'ACTIVE');
+  let code = null;
+  if (rows.length && !rows.some(open)) code = rows.some((r) => r.status === 'TEMPORARILY_CLOSED') ? 'BRANCH_TEMP_CLOSED' : 'BRANCH_INACTIVE';
+  return { code, hasStatus };
+}
+
 // Cinemas hidden from public lists: only the INACTIVE ones. A temporarily closed branch keeps its showtimes listed.
 async function hiddenCinemas(db) {
   const closed = await closedCinemas(db);
@@ -89,4 +117,4 @@ const CLOSED_BODY = {
   BRANCH_TEMP_CLOSED: { error: 'សាខានេះបានបិទបណ្ដោះអាសន្ន។ បច្ចុប្បន្ន មិនអាចធ្វើការកក់ថ្មី ឬបង្កើតការបញ្ចាំងថ្មីនៅសាខានេះបានទេ។ ការបញ្ចាំងដែលមានស្រាប់នៅតែបង្ហាញក្នុងបញ្ជី ហើយអតិថិជនដែលមានសំបុត្រត្រឹមត្រូវនៅតែអាចចូលទស្សនាបានតាមលក្ខខណ្ឌធម្មតា។', code: 'BRANCH_TEMP_CLOSED' },
 };
 
-module.exports = { branchesByCinema, closedCinemas, hiddenCinemas, CLOSED_BODY };
+module.exports = { branchesByCinema, closedCinemas, cinemaClosedCode, hiddenCinemas, CLOSED_BODY };

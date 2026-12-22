@@ -8,7 +8,8 @@
  * which (with app.set("trust proxy", 1) in server.js) is the real client
  * IP from X-Forwarded-For, not the proxy address. Never read the header directly.
  */
-function rateLimit({ max = 10, windowMs = 60 * 1000, message = 'Too many requests. Please wait a minute and try again.', countStatus } = {}) {
+// key(req): what one "client" is. Default is the IP; the POS uses the signed-in user, so tills behind one shop router do not share a limit.
+function rateLimit({ max = 10, windowMs = 60 * 1000, message = 'Too many requests. Please wait a minute and try again.', countStatus, key } = {}) {
   const hits = new Map(); // ip -> { count, start }
 
   // drop old windows now and then so the map can't grow forever
@@ -19,7 +20,7 @@ function rateLimit({ max = 10, windowMs = 60 * 1000, message = 'Too many request
   sweep.unref();
 
   return function rateLimitMiddleware(req, res, next) {
-    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const ip = (key && key(req)) || req.ip || req.socket?.remoteAddress || 'unknown';
     const now = Date.now();
     let h = hits.get(ip);
     if (!h || now - h.start >= windowMs) {

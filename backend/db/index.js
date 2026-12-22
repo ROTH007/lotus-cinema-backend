@@ -94,6 +94,9 @@ async function initDb() {
     const have = (await h.prepare('PRAGMA table_info(kiosk_devices)').all()).map((col) => col.name);
     for (const [name, type] of [['cinema_id', 'INTEGER REFERENCES cinemas(cinema_id)'], ['lock_count', 'INTEGER NOT NULL DEFAULT 0'], ['last_failed_at', 'TEXT']])
       if (!have.includes(name)) await h.exec(`ALTER TABLE kiosk_devices ADD COLUMN ${name} ${type}`);
+    // Phase 3A POS tables (after the kiosk block: they write to its audit_log). Postgres uses sql/pos_phase3a.postgres.sql.
+    const pos = require('../pos/schema');
+    await h.exec(pos.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + pos.SQLITE_TRIGGERS);
   }
   return h;
 }
