@@ -42,6 +42,10 @@ async function initPool() {
     ssl: { rejectUnauthorized: false }, // Neon requires SSL; this accepts its cert chain
     max: 5,
   });
+  // An idle connection can be closed by the database or the network (a restart, Neon scaling to zero, a dropped link). The pool reports that
+  // as an 'error' event, and Node ends the whole process when an 'error' event has no listener. Log it and carry on: the pool drops that
+  // connection and opens a new one for the next query.
+  pool.on('error', (e) => console.error('Postgres pool: an idle connection was closed (' + (e && e.message ? e.message : 'unknown') + '). A new one is made when needed.'));
   // fail fast on boot if the connection string is wrong, rather than
   // waiting for the first request to discover it
   const client = await pool.connect();
