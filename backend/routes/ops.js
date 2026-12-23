@@ -132,6 +132,27 @@ module.exports = function createOpsRouter({ health, ops, now = () => Date.now(),
     });
   });
 
+  // What a Superadmin should look at now, for the notification bell. Built from the same cached parts as the summary (no extra queries).
+  // `key` names the event for read state: a different kiosk going offline, or a new hour of a security burst, is a new event.
+  router.systemWarnings = async () => {
+    const t = now();
+    const out = [];
+    const h = await health.check();
+    if (h.db !== 'up') out.push({ code: 'DB_DOWN', key: 'sys:DB_DOWN', severity: 'critical', params: {} });
+    else if (!h.ok) out.push({ code: 'HEALTH_DEGRADED', key: `sys:HEALTH:${h.accountSecurity}:${h.sweep}`, severity: 'warn', params: { accountSecurity: h.accountSecurity, sweep: h.sweep } });
+    const parts = await dbParts();
+    const hour = Math.floor(t / 3600e3);
+    for (const a of (parts.security && parts.security.attention) || []) out.push({ code: 'SECURITY_ATTENTION', key: `sys:SEC:${a.code}:${hour}`, severity: 'warn', params: { event: a.code, lastHour: a.lastHour } });
+    const devices = (parts.kiosks && parts.kiosks.devices) || [];
+    for (const [state, code, severity] of [['OFFLINE', 'KIOSK_OFFLINE', 'warn'], ['UNKNOWN', 'KIOSK_UNKNOWN', 'info']]) {
+      const list = devices.filter((d) => d.state === state);
+      if (list.length) out.push({ code, key: `sys:${code}:${list.map((d) => d.id).join(',')}`, severity, params: { count: list.length, labels: list.slice(0, 3).map((d) => d.label) } });
+    }
+    const up = ops.processView(t).uptimeSeconds;
+    if (up < 600) out.push({ code: 'RESTARTED', key: `sys:RESTARTED:${ops.startedAt()}`, severity: 'info', params: { minutes: Math.max(1, Math.round(up / 60)) } });
+    return out;
+  };
+
   return router;
 };
 module.exports.SECURITY_ACTIONS = SECURITY_ACTIONS;

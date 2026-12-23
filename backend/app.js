@@ -55,7 +55,9 @@ function createApp() {
 
   app.get('/api/health', (req, res) => res.json({ ok: true, mode })); // shallow: the process answers; it never touches the database
   app.get('/api/health/deep', rateLimit({ max: 30, windowMs: 60_000, message: 'Too many health checks.' }), health.handler);
-  app.use('/api/ops', require('./routes/ops')({ health, ops })); // detailed status: SUPERADMIN (and till activity for managers)
+  const opsRouter = require('./routes/ops')({ health, ops });
+  app.use('/api/ops', opsRouter); // detailed status: SUPERADMIN (and till activity for managers)
+  app.use('/api/notifications', require('./routes/notifications')({ systemWarnings: opsRouter.systemWarnings })); // in-app bell: derived, nothing stored
 
   // Serve the built React app if present (after `npm run build` in ../frontend)
   const dist = path.join(__dirname, '..', 'frontend', 'dist');

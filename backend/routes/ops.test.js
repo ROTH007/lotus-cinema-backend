@@ -27,7 +27,8 @@ async function setup(t, { dbTimeoutMs = 3000, healthTimeoutMs = 2000 } = {}) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json());
-  app.use('/api/ops', createOpsRouter({ health, ops, now: () => Date.now(), dbTimeoutMs }));
+  const router = createOpsRouter({ health, ops, now: () => Date.now(), dbTimeoutMs });
+  app.use('/api/ops', router);
   app.get('/api/health/deep', health.handler);
   const server = await new Promise((r) => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
   t.after(() => server.close());
@@ -39,7 +40,7 @@ async function setup(t, { dbTimeoutMs = 3000, healthTimeoutMs = 2000 } = {}) {
   };
   const audit = (action, severity = 'INFO', at = new Date(NOW - 5 * 60_000).toISOString(), actor = 'USER', actorId = 1) =>
     db.raw.prepare("INSERT INTO audit_log (actor_type, actor_id, action, entity, severity, created_at) VALUES (?, ?, ?, 'user', ?, ?)").run(actor, actorId, action, severity, at);
-  return { get, ops, audit, tokenOf };
+  return { get, ops, audit, tokenOf, router };
 }
 
 test('only a Superadmin reads the summary; every other role and no sign-in are refused, and refusals are logged', async (t) => {
@@ -195,4 +196,18 @@ test('the real POS gate records a till\'s activity (cashiers only), and a refuse
   assert.strictEqual((await call(CASH)).status, 200);
   const list = liveOps.tillList(Date.now());
   assert.deepStrictEqual(list.filter((x) => x.userId === CASH).map((x) => [x.cinemaId, x.activity]), [[1, 'ACTIVE']]);
+});
+
+test('system warnings for the notification bell: database, security bursts, offline and old-agent kiosks, a fresh restart; each with a stable key', async (t) => {
+  const s = await setup(t);
+  assert.deepStrictEqual((await s.router.systemWarnings()).map((w) => w.code), ['RESTARTED'], 'a quiet system: only "just restarted"');
+  for (let i = 0; i < 10; i++) s.audit('LOGIN_LOCKED', 'WARN', new Date(NOW - 5 * 60_000).toISOString());
+  const d = db.raw.prepare("INSERT INTO kiosk_devices (device_id, label, status, cinema_id, public_key, last_seen_at, agent_version, created_by, created_at) VALUES (?, ?, 'ACTIVE', 1, 'k', ?, ?, 1, 'x')");
+  d.run(1, 'Front', new Date(NOW - 30 * 60_000).toISOString(), '0.2.0'); d.run(2, 'Old PC', new Date(NOW - 30 * 60_000).toISOString(), '0.1.0'); d.run(3, 'Fine', new Date(NOW - 20_000).toISOString(), '0.2.0');
+  t.mock.timers.setTime(NOW + 20_000); // past the 15 s cache of the database parts
+  const w = await s.router.systemWarnings();
+  assert.deepStrictEqual(w.map((x) => [x.code, x.severity]).sort(), [['KIOSK_OFFLINE', 'warn'], ['KIOSK_UNKNOWN', 'info'], ['RESTARTED', 'info'], ['SECURITY_ATTENTION', 'warn']]);
+  assert.deepStrictEqual(w.find((x) => x.code === 'KIOSK_OFFLINE').params, { count: 1, labels: ['Front'] });
+  assert.ok(w.every((x) => /^sys:/.test(x.key)) && new Set(w.map((x) => x.key)).size === w.length);
+  assert.ok(!/@|password|token/i.test(JSON.stringify(w)));
 });
