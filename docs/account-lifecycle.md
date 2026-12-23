@@ -25,7 +25,7 @@ Never on yourself; never the last active Superadmin (checked in the transaction,
 They stay open. Approvers reject a pending one, or revoke or reassign an approved one to an active cashier of the same cinema; approving a request for a cashier who cannot complete it is refused. Approved refunds also expire on their own deadline.
 
 ## Database
-`sql/account_lifecycle.postgres.sql` (apply) and `sql/account_lifecycle.rollback.postgres.sql` (undo; refuses while any account is not ACTIVE or on a temporary password). The SQLite demo adds the columns at start-up. Verified on SQLite, PGlite and an isolated Neon branch (`backend/accounts/pgPoolCheck.js`, by hand).
+`sql/account_lifecycle.postgres.sql` (apply) and `sql/account_lifecycle.rollback.postgres.sql` (undo; refuses while any account is not ACTIVE or on a temporary password). The rollback keeps `users.token_version` so a revoked session cannot come back when the migration is applied again, and, because the old code ignores session versions, it also refuses whenever any session was ever revoked unless the operator confirms that `JWT_SECRET` was changed (`SET lotus.jwt_secret_rotated = 'yes'`). The SQLite demo adds the columns at start-up. Verified on SQLite, PGlite and an isolated Neon branch (`backend/accounts/pgPoolCheck.js`, by hand).
 
 ## Audit
 Each action writes an `audit_log` row in the same transaction (`entity = 'user'`, the reason, from and to status, never a password). `GET /api/users/:id/history` lists them.
