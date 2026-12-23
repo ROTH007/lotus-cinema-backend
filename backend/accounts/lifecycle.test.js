@@ -348,8 +348,10 @@ test('the last active Superadmin cannot be suspended or deactivated; with two, o
 test('two Superadmins removing each other at the same moment: exactly one succeeds', async (t) => {
   const s = await setup(t);
   const [x, y] = await Promise.all([s.act('deactivate', SUPER2, { confirmUsername: 'boss2' }, SUPER), s.act('deactivate', SUPER, { confirmUsername: 'boss' }, SUPER2)]);
-  assert.deepStrictEqual([x.status, y.status].sort(), [200, 409]);
-  assert.ok([x, y].some((r) => r.body.code === 'LAST_SUPERADMIN' || r.body.code === 'BAD_STATE' || r.status === 401), 'the loser is refused');
+  // The loser is refused either at the last-Superadmin rule (409) or, if the winner finished first, at sign-in (401): both are correct.
+  const [win, lose] = [x, y].sort((a, b) => a.status - b.status);
+  assert.strictEqual(win.status, 200);
+  assert.ok(lose.status === 409 || lose.status === 401, `the loser is refused (${lose.status})`);
   assert.strictEqual(s.n('users', "role = 'SUPERADMIN' AND status = 'ACTIVE'"), 1);
 });
 
