@@ -3,10 +3,13 @@
 -- It REFUSES while any account is suspended or deactivated (the old code has no status, so they would silently become active
 -- again) or still has a temporary password. Reactivate or finish those first. It never edits or deletes a user row.
 --
--- READ THIS FIRST: after the columns are gone the server code that checks the session version must be rolled back too, and
--- the old code cannot revoke anything. Every token issued before the rollback becomes valid again until it expires (7 days),
--- including ones that were revoked. If any session was revoked on purpose, change JWT_SECRET on the host at the same time
--- (that signs everybody out) and say so to the staff.
+-- READ THIS FIRST: the server code that checks the session version must be rolled back too, and the old code cannot revoke
+-- anything: it ignores the version in a token. So every token issued before the rollback, including ones that were revoked
+-- on purpose, works again until it expires (7 days), unless JWT_SECRET is changed on the host (that signs everybody out).
+-- Therefore, if any session was ever revoked (any token_version above 0), this script refuses unless you confirm in the same
+-- session, after changing JWT_SECRET:   SET lotus.jwt_secret_rotated = 'yes';
+-- The users.token_version column is KEPT on purpose (it is harmless to old code): dropping it would restart the count at 0 when
+-- the migration is applied again, and a token revoked at version 0 would work again.
 BEGIN;
 
 DO $$
@@ -17,6 +20,10 @@ BEGIN
     EXECUTE 'SELECT COUNT(*) FROM users WHERE status <> ''ACTIVE'' OR must_change_password <> 0' INTO n;
     IF n > 0 THEN
       RAISE EXCEPTION 'rollback refused: % account(s) are suspended, deactivated or on a temporary password', n;
+    END IF;
+    EXECUTE 'SELECT COUNT(*) FROM users WHERE token_version > 0' INTO n;
+    IF n > 0 AND COALESCE(current_setting('lotus.jwt_secret_rotated', true), '') <> 'yes' THEN
+      RAISE EXCEPTION 'rollback refused: % account(s) had sessions revoked, and the old code would honour those tokens again. Change JWT_SECRET, then SET lotus.jwt_secret_rotated = ''yes''; and run this again', n;
     END IF;
   END IF;
 END $$;
@@ -34,7 +41,7 @@ ALTER TABLE users DROP COLUMN IF EXISTS status_reason;
 ALTER TABLE users DROP COLUMN IF EXISTS password_changed_at;
 ALTER TABLE users DROP COLUMN IF EXISTS password_expires_at;
 ALTER TABLE users DROP COLUMN IF EXISTS must_change_password;
-ALTER TABLE users DROP COLUMN IF EXISTS token_version;
+-- token_version is kept (see above)
 ALTER TABLE users DROP COLUMN IF EXISTS status;
 
 COMMIT;

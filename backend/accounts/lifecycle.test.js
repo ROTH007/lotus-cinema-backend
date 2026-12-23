@@ -449,6 +449,40 @@ test('a suspended cashier cannot hand a refund back; after reactivation (a new s
   assert.strictEqual((await s.call('POST', `/pos/void-requests/${rq.id}/complete`, {}, fresh)).status, 201);
 });
 
+test('a suspended or deactivated cashier or approver can do nothing in POS: sell, ask, cancel, approve, reject, revoke, reassign, hand a refund back', async (t) => {
+  const s = await setup(t);
+  const sale1 = await s.sale(A), rq = await s.ask(A, sale1); // pending
+  const sale2 = await s.sale(A), rq2 = await s.ask(A, sale2);
+  await s.call('POST', `/pos/void-requests/${rq2.id}/approve`, {}, s.tokenOf(MGR1)); // awaiting refund
+  const counts = () => JSON.stringify(['pos_sales', 'pos_void_requests', 'pos_voids'].map((tb) => s.n(tb)).concat(s.raw.prepare('SELECT status FROM pos_void_requests ORDER BY rowid').all().map((r) => r.status)));
+  const before = counts();
+  const routes = (id) => [
+    ['POST', '/pos/sales', { clientTxnId: uuid(), items: [{ itemId: 1, qty: 1 }], tenderedCents: 5000 }],
+    ['POST', `/pos/sales/${sale1.saleId}/void-requests`, { reason: 'Customer returned the popcorn, it was cold' }],
+    ...['cancel', 'approve', 'reject', 'revoke', 'withdraw', 'complete'].map((a) => ['POST', `/pos/void-requests/${id}/${a}`, { note: 'trying it anyway' }]),
+    ['POST', `/pos/void-requests/${rq2.id}/reassign`, { assignTo: B, cashNotReturned: true, note: 'trying it anyway' }],
+  ];
+  const attempt = async (who, oldToken) => {
+    for (const tok of [oldToken, s.tokenOf(who)]) {
+      for (const id of [rq.id, rq2.id]) {
+        for (const [m, p, b] of routes(id)) {
+          const r = await s.call(m, p, b, tok);
+          assert.ok([401, 403].includes(r.status), `${who} ${m} ${p} answered ${r.status}`);
+        }
+      }
+    }
+  };
+  for (const who of [A, MGR1]) {
+    const oldToken = s.tokenOf(who);
+    await s.act('suspend', who);
+    await attempt(who, oldToken);
+    s.raw.prepare("UPDATE users SET status = 'DEACTIVATED' WHERE user_id = ?").run(who);
+    await attempt(who, oldToken);
+    s.raw.prepare("UPDATE users SET status = 'ACTIVE' WHERE user_id = ?").run(who);
+  }
+  assert.strictEqual(counts(), before, 'no sale, request or void changed');
+});
+
 /* ---------------- fail closed ---------------- */
 
 test('without the security columns, or when the database fails, everything signed-in answers 503 and sign-in too', async (t) => {

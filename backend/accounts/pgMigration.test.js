@@ -81,8 +81,14 @@ test('account lifecycle migration: applies without touching a row, is idempotent
   await pg.exec("UPDATE users SET must_change_password = 0 WHERE username = 'mgr'");
 
   // ---- rollback, then the whole round trip again
-  await pg.exec(sql('account_lifecycle.rollback.postgres.sql'));
-  assert.strictEqual((await one("SELECT COUNT(*)::int n FROM information_schema.columns WHERE table_name = 'users' AND column_name IN ('status','token_version','must_change_password','password_expires_at','password_changed_at','status_reason','status_changed_at','status_changed_by')")).n, 0);
+  // sessions were revoked on this database (till is at version 3): the rollback refuses until the operator confirms JWT_SECRET was changed
+  await fails(sql('account_lifecycle.rollback.postgres.sql'), /sessions revoked, and the old code would honour/, 'rollback without the JWT_SECRET confirmation');
+  await fails("SET lotus.jwt_secret_rotated = 'no'; " + sql('account_lifecycle.rollback.postgres.sql'), /sessions revoked/, 'a wrong confirmation');
+  await pg.exec("SET lotus.jwt_secret_rotated = 'yes'; " + sql('account_lifecycle.rollback.postgres.sql'));
+  await pg.exec("RESET lotus.jwt_secret_rotated");
+  assert.strictEqual((await one("SELECT COUNT(*)::int n FROM information_schema.columns WHERE table_name = 'users' AND column_name IN ('status','must_change_password','password_expires_at','password_changed_at','status_reason','status_changed_at','status_changed_by')")).n, 0);
+  // the session version survives the rollback: a revoked token cannot come back when the migration is applied again
+  assert.strictEqual((await one("SELECT token_version FROM users WHERE username = 'till'")).token_version, 3);
   assert.strictEqual((await one("SELECT COUNT(*)::int n FROM pg_trigger WHERE tgname = 'users_account_guard'")).n, 0);
   assert.strictEqual((await one("SELECT COUNT(*)::int n FROM pg_proc WHERE proname = 'users_account_guard'")).n, 0);
   const afterRollback = JSON.parse(await snapshot()).map((r) => r.username).sort();
@@ -90,6 +96,8 @@ test('account lifecycle migration: applies without touching a row, is idempotent
   await pg.exec(sql('account_lifecycle.rollback.postgres.sql')); // a second rollback is a no-op
   await pg.exec(sql('account_lifecycle.postgres.sql'));
   assert.strictEqual((await one("SELECT COUNT(*)::int n FROM users WHERE status = 'ACTIVE'")).n, 5);
+  assert.strictEqual((await one("SELECT token_version FROM users WHERE username = 'till'")).token_version, 3, 're-applied: the session version was not reset');
+  await fails("UPDATE users SET token_version = 0 WHERE username = 'till'", /session version never goes down/, 'the guard is back');
 
   // ---- the POS side still holds after all this
   await pg.exec("SELECT 1 FROM pos_void_requests LIMIT 1");
