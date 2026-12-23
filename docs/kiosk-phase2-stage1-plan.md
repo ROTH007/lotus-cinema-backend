@@ -1,5 +1,7 @@
 # Lotus Cinema Smart Ticket Kiosk: Phase 2, Stage 1 plan
 
+> **Historical document (note added 2026-12-23).** This is the original Stage 1 plan. The kiosk was built in later stages (device enrolment, cinema binding, staff unlock, manager lock; see the git history of `backend/kiosk/` and `kiosk-agent/`). The status line below describes the plan at the time it was written and is no longer the current state.
+
 **Status: PENDING REVIEW. PLAN ONLY. Stage 2 is NOT approved. Nothing is implemented, no migration is created or applied, nothing is Approved or Delivered.**
 Last updated: 2026-12-07 (owner decisions applied; `JWT_SECRET` required in every environment; the FINAL strict no-refund policy in §0A applied across the document; decisions renumbered Q1–Q8; the plan has 6 new tables; final edits: the cancel guard decides from local data only and makes no Bakong call; a payment arriving after a cancel or expiry is a third `REVIEW_REQUIRED` trigger; an `audit_log` record never clears `REVIEW_REQUIRED` and there is no clearing API; new section on the cancellation-vs-payment race; duplicate-payment detection and Bakong verification for the cancel guard stay open).
 Written for: the project owner and the engineers who will implement later stages.
