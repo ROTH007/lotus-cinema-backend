@@ -2,7 +2,11 @@
 const express = require('express');
 const path = require('path');
 const { applySecurity } = require('./utils/security');
-const { USE_ORACLE, USE_POSTGRES } = require('./db');
+const { getDb, USE_ORACLE, USE_POSTGRES } = require('./db');
+const ops = require('./utils/ops');
+const { createHealth } = require('./utils/health');
+const { rateLimit } = require('./utils/rateLimit');
+const bakong = require('./bakong');
 
 function createApp() {
   const app = express();
@@ -10,6 +14,9 @@ function createApp() {
   app.set('trust proxy', 1);
   applySecurity(app); // no X-Powered-By, CORS limited to CORS_ORIGINS
   app.use(express.json());
+  app.use('/api', ops.middleware()); // process-local request counts and latency (never the body, never the user)
+  // Deep health: the database really answers. Public and minimal (see utils/health.js); cached, shared and rate limited.
+  const health = createHealth({ getDb, ops, sweepEnabled: () => bakong.enabled(), version: String(process.env.RENDER_GIT_COMMIT || '').slice(0, 7) });
 
   // API routes
   app.use('/api/auth', require('./routes/auth'));
@@ -46,7 +53,9 @@ function createApp() {
   // so all three always agree instead of drifting out of sync.
   const mode = USE_ORACLE ? 'oracle' : USE_POSTGRES ? 'postgres' : 'sqlite-demo';
 
-  app.get('/api/health', (req, res) => res.json({ ok: true, mode }));
+  app.get('/api/health', (req, res) => res.json({ ok: true, mode })); // shallow: the process answers; it never touches the database
+  app.get('/api/health/deep', rateLimit({ max: 30, windowMs: 60_000, message: 'Too many health checks.' }), health.handler);
+  app.use('/api/ops', require('./routes/ops')({ health, ops })); // detailed status: SUPERADMIN (and till activity for managers)
 
   // Serve the built React app if present (after `npm run build` in ../frontend)
   const dist = path.join(__dirname, '..', 'frontend', 'dist');
@@ -71,6 +80,7 @@ function createApp() {
       if (res.headersSent) return next(err);
       return res.status(status).json({ error: 'Bad request' });
     }
+    ops.recordError();
     console.error(`[${req.method} ${req.originalUrl}]`, err);
     if (res.headersSent) return next(err);
     res.status(500).json({ error: 'Internal server error' });

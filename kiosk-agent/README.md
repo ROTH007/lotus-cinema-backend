@@ -28,3 +28,6 @@ The key and config are in `~/.lotus-kiosk/` (outside the repo). On Windows the k
 your user account's folder permissions; it is not encrypted with the OS credential store.
 The agent accepts requests from `http://localhost:5175` and `http://127.0.0.1:5175`; add
 `"allowedOrigins": [...]` to `agent.json` for another address.
+
+## Heartbeat (agent 0.2.0)
+While it runs, the agent sends a signed `POST /api/kiosk/heartbeat` every 60 seconds with the same key and counter as every other call, so the server (and Manager > Kiosks, and Superadmin > System Status) can show Online, Stale, Offline or Locked. A failure is logged once per change and never stops the agent. It says the agent reached the server, not that the printer or scanner works. Update the agent on a kiosk PC by stopping it, copying `agent.js`, and starting it again; an agent already running keeps working without a heartbeat (the kiosk then shows Offline).

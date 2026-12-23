@@ -1,6 +1,7 @@
 // Shared by the POS routes (sales, history, reports and voids): who is asking, and which sales they may see.
 const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
+const ops = require('../utils/ops');
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 const bad = (res, status, code, error, extra) => res.status(status).json({ error, code, ...extra });
@@ -17,6 +18,7 @@ function posAccess(...allowed) {
     if (row.role === ROLES.POS_STAFF && cinemaId === null)
       return bad(res, 403, 'NO_CINEMA', 'This till account has no cinema yet. Ask a Superadmin to assign one.');
     req.pos = { userId: id, role: row.role, cinemaId };
+    if (row.role === ROLES.POS_STAFF) ops.touchTill(id, cinemaId); // process-local: when this till last made a request (not whether it is connected)
     next();
   };
 }

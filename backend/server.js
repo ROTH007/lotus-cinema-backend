@@ -2,6 +2,7 @@ require('dotenv').config({ quiet: true });   // loads backend/.env if present
 
 const { initDb, getDb, USE_ORACLE, USE_POSTGRES } = require('./db');
 const { releaseExpiredHolds } = require('./utils/bookingHolds');
+const ops = require('./utils/ops');
 
 const { createApp } = require('./app');
 
@@ -21,7 +22,7 @@ initDb()
     // (a last Bakong check, then expire and free the seats). No-op when
     // Bakong is not configured.
     setInterval(() => {
-      releaseExpiredHolds(getDb()).catch((e) => console.error('Hold sweep failed:', e.message));
+      releaseExpiredHolds(getDb()).then(() => ops.sweepOk(), (e) => { ops.sweepFail(); console.error('Hold sweep failed:', e.message); });
     }, 60 * 1000).unref();
 
     app.listen(PORT, () => {

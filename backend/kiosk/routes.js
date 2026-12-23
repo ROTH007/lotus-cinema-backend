@@ -15,6 +15,7 @@ const K = require('./crypto');
 const { sandbox, insertVerification: addVerification } = require('./verification');
 const { judge, showStart, expiry } = require('./judge');
 const state = require('./printState');
+const { kioskState, lastContactSeconds } = require('../utils/kioskState');
 
 const PEPPER = process.env.KIOSK_TOKEN_PEPPER;
 // Test-only switches. Both stay off in production.
@@ -310,6 +311,14 @@ async function resolveToken(req, res) {
 }
 
 // The limit comes after the signature check, so unsigned traffic cannot use up a kiosk's allowance.
+// Heartbeat: a signed no-op sent by the kiosk agent every 60 seconds. deviceAuth does all the work (signature, counter, lock, revoke) and
+// records last_seen_at; this route only answers. Same authentication as every other kiosk call: an unsigned or replayed one is refused.
+router.post('/api/kiosk/heartbeat', rateLimit({ max: 20 }), deviceAuth, async (req, res) => {
+  const version = String(req.body?.agentVersion || '').slice(0, 20);
+  if (version && version !== req.device.agent_version) await getDb().prepare('UPDATE kiosk_devices SET agent_version = ? WHERE device_id = ?').run(version, req.device.device_id);
+  res.set('Cache-Control', 'no-store').json({ ok: true, serverTime: nowIso(), status: req.device.status });
+});
+
 router.post('/api/kiosk/verify', deviceAuth, requireKioskStaff, rateLimit({ max: 60 }), async (req, res) => {
   const r = await resolveToken(req, res);
   if (!r) return;
@@ -454,7 +463,8 @@ router.get('/api/manager/kiosks', ...manager, async (req, res) => {
     )
     .all(...(req.scope.cinemaId === null ? [] : [req.scope.cinemaId]));
   const branches = await branchesByCinema(db);
-  res.json(rows.map((d) => ({ ...d, locked: locked(d), branch: branches.get(Number(d.cinema_id)) || null })));
+  const t = Date.now();
+  res.json(rows.map((d) => ({ ...d, locked: locked(d), branch: branches.get(Number(d.cinema_id)) || null, state: kioskState(d, t), lastContactSeconds: lastContactSeconds(d, t) })));
 });
 
 // A new one-time code for the same device, to set its PC up again. The old key works until the code is used.

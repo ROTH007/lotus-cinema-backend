@@ -40,7 +40,7 @@ const PUBLIC = new Set([
   // sign-in steps
   'POST /api/auth/register', 'POST /api/auth/login', 'POST /api/auth/google',
   // the site itself
-  'GET /api/health', 'GET *',
+  'GET /api/health', 'GET /api/health/deep', 'GET *', // the two health checks answer almost nothing (utils/health.js)
   'GET /api/movies/', 'GET /api/movies/genres', 'GET /api/movies/:id',
   'GET /api/showtimes/by-date/:date', 'GET /api/showtimes/:id/seats',
   'GET /api/concessions/', 'GET /api/banners/', 'GET /api/popups/active', 'GET /api/popups/image/:id', 'GET /api/offers/', 'GET /api/branches/',
@@ -53,7 +53,7 @@ const PUBLIC = new Set([
   'POST /api/kiosk/sandbox/confirm-payment', // answers 404 unless the kiosk sandbox is switched on
 ]);
 // Kiosk device routes: a device signature plus the shared staff token, not a user account. They refuse everything else (401, or 429 after forged tries).
-const DEVICE = new Set(['POST /api/kiosk/verify', 'POST /api/kiosk/print-start', 'POST /api/kiosk/print-result']);
+const DEVICE = new Set(['POST /api/kiosk/verify', 'POST /api/kiosk/print-start', 'POST /api/kiosk/print-result', 'POST /api/kiosk/heartbeat']);
 
 const app = createApp();
 const all = walk(app._router.stack);

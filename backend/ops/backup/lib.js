@@ -186,4 +186,38 @@ const gpgPath = (p) => {
 };
 const exe = (dir, name) => path.join(dir, process.platform === 'win32' ? `${name}.exe` : name);
 
-module.exports = { constraintDiff, parseDbUrl, directHost, endpointLabel, libpqEnv, fingerprint, compareFingerprints, sha256File, verifyManifest, planRetention, findPgBin, exe, sha, gpgBin, gpgPath };
+
+/* ---------------- a temporary local PostgreSQL (for drills; never a real database) ---------------- */
+
+// Creates a cluster in `<work>/<name>`, listening on 127.0.0.1 only, on a free port, with a throw-away certificate (the application always
+// connects with SSL). stop() shuts it down; the caller deletes the folder.
+async function startTempCluster({ bin, dir, ssl = true }) {
+  const { spawn } = require('child_process');
+  const net = require('net');
+  const run = (cmd, args, opts = {}) => new Promise((resolve) => {
+    const p = spawn(cmd, args, { ...opts, stdio: opts.detach ? 'ignore' : ['ignore', 'pipe', 'pipe'] });
+    let err = ''; if (p.stderr) p.stderr.on('data', (d) => { err += d; });
+    p.on('error', (e) => resolve({ code: -1, err: String(e) }));
+    p.on(opts.detach ? 'exit' : 'close', (code) => resolve({ code, err }));
+  });
+  const port = await new Promise((r) => { const s = net.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => r(p)); }); });
+  const superPw = crypto.randomBytes(18).toString('base64url');
+  fs.mkdirSync(dir, { recursive: true });
+  const pwfile = path.join(dir, '..', `pw-${path.basename(dir)}`);
+  fs.writeFileSync(pwfile, superPw);
+  const data = path.join(dir, 'pgdata');
+  let r = await run(exe(bin, 'initdb'), ['-D', data, '-U', 'postgres', '--auth=scram-sha-256', '--pwfile', pwfile, '-E', 'UTF8', '--locale-provider=builtin', '--builtin-locale=C.UTF-8', '--locale=C', '--no-sync']);
+  if (r.code) throw new Error('initdb failed: ' + r.err.slice(-200));
+  if (ssl) {
+    r = await run('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', 'server.key', '-out', 'server.crt', '-subj', '/CN=localhost', '-days', '1'], { cwd: data });
+    if (r.code) throw new Error('openssl failed: ' + r.err.slice(-200));
+  }
+  fs.appendFileSync(path.join(data, 'postgresql.conf'), `\nlisten_addresses = '127.0.0.1'\nport = ${port}\n${ssl ? 'ssl = on\n' : ''}fsync = off\nfull_page_writes = off\nmax_connections = 80\nlog_min_messages = warning\n`);
+  const start = () => run(exe(bin, 'pg_ctl'), ['-D', data, '-l', path.join(dir, 'postgres.log'), '-w', '-t', '60', 'start'], { detach: true });
+  r = await start();
+  if (r.code) throw new Error('postgres did not start');
+  fs.rmSync(pwfile, { force: true });
+  return { port, superPw, data, start, stop: (mode = 'fast') => run(exe(bin, 'pg_ctl'), ['-D', data, '-m', mode, '-w', 'stop']) };
+}
+
+module.exports = { startTempCluster, constraintDiff, parseDbUrl, directHost, endpointLabel, libpqEnv, fingerprint, compareFingerprints, sha256File, verifyManifest, planRetention, findPgBin, exe, sha, gpgBin, gpgPath };

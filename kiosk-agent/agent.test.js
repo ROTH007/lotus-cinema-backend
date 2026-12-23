@@ -27,6 +27,7 @@ function fakeBackend() {
       '/api/kiosk/verify': { result: 'VALID', ticket: { reference: 'LC1' } },
       '/api/kiosk/print-start': { printSessionId: 'ps_1', ticket: { reference: 'LC1' } },
       '/api/kiosk/print-result': { printStatus: 'PRINTED' },
+      '/api/kiosk/heartbeat': { ok: true },
     }[path];
     return { status: ok ? 200 : 401, json: async () => (ok ? data : { code: 'DEVICE_AUTH_FAILED' }) };
   };
@@ -127,4 +128,56 @@ test('enroll: the counter continues from the server\'s value', async (t) => {
     execFile(process.execPath, args, { env: { ...process.env, HOME: home, USERPROFILE: home } }, (e) => (e ? reject(e) : resolve())));
   const config = JSON.parse(fs.readFileSync(path.join(home, '.lotus-kiosk', 'agent.json'), 'utf8'));
   assert.deepStrictEqual([config.deviceId, config.counter], [7, 41]);
+});
+
+/* ---------------- heartbeat ---------------- */
+
+async function bare() {
+  const backend = fakeBackend();
+  const server = createAgent({ config: { backendUrl: 'http://backend.invalid', deviceId: 7, counter: 0 }, privateKey, fetchImpl: backend.fetchImpl });
+  return { server, backend };
+}
+
+test('heartbeat: a signed request with the agent version, the counter moves, and the backend accepts it', async () => {
+  const { server, backend } = await bare();
+  assert.strictEqual(await server.beat(), 200);
+  assert.deepStrictEqual(backend.calls.map((c) => [c.path, c.ok, c.body.agentVersion]), [['/api/kiosk/heartbeat', true, '0.2.0']]);
+});
+
+test('heartbeat: runs in the same queue as scans, so counters stay in order and every request is accepted', async () => {
+  const backend = fakeBackend();
+  const server = createAgent({ config: { backendUrl: 'http://backend.invalid', deviceId: 7, counter: 0 }, privateKey, fetchImpl: backend.fetchImpl });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  const origin = ORIGIN;
+  const calls = Array.from({ length: 6 }, (_, i) => (i % 2 ? server.beat() : fetch(`http://127.0.0.1:${port}/agent/v1/status`, { headers: { Origin: origin } }).then((r) => r.status)));
+  await Promise.all(calls);
+  assert.strictEqual(backend.calls.length, 3);
+  assert.ok(backend.calls.every((c) => c.ok), 'no replayed or out-of-order counter');
+  server.closeAllConnections(); await new Promise((r) => server.close(r));
+});
+
+test('heartbeat: an unreachable or refusing server never throws and is logged once per change', async () => {
+  const logged = [];
+  const real = console.log; console.log = (...a) => logged.push(a.join(' '));
+  try {
+    let mode = 'down';
+    const server = createAgent({ config: { backendUrl: 'http://backend.invalid', deviceId: 7, counter: 0 }, privateKey, fetchImpl: async () => { if (mode === 'down') throw new Error('network'); return { status: mode === 'refused' ? 423 : 200, json: async () => ({}) }; } });
+    assert.strictEqual(await server.beat(), 0); assert.strictEqual(await server.beat(), 0); assert.strictEqual(await server.beat(), 0);
+    mode = 'refused'; assert.strictEqual(await server.beat(), 423);
+    mode = 'ok'; assert.strictEqual(await server.beat(), 200); assert.strictEqual(await server.beat(), 200);
+  } finally { console.log = real; }
+  assert.deepStrictEqual(logged, ['Heartbeat: server not reachable.', 'Heartbeat refused (423).', 'Heartbeat: server reached.']);
+});
+
+test('heartbeat: startHeartbeat beats now and on the interval, once only, and stops when the agent stops', async () => {
+  const { server, backend } = await bare();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  server.startHeartbeat(25); server.startHeartbeat(25); // a second call starts nothing new
+  await new Promise((r) => setTimeout(r, 140));
+  const n = backend.calls.length;
+  assert.ok(n >= 3 && n <= 9, `${n} heartbeats in 140 ms at a 25 ms interval`);
+  server.closeAllConnections(); await new Promise((r) => server.close(r));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.strictEqual(backend.calls.length, n, 'no heartbeat after close');
 });

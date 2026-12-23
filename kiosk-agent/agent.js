@@ -9,7 +9,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const PORT = 4002;
-const VERSION = '0.1.0';
+const VERSION = '0.2.0'; // 0.2.0: sends a signed heartbeat every 60 seconds
 const HOME = path.join(os.homedir(), '.lotus-kiosk'); // outside the repo
 const CONFIG = path.join(HOME, 'agent.json');
 const KEY = path.join(HOME, 'device.key'); // never printed, never committed
@@ -29,7 +29,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
   let queue = Promise.resolve(); // one backend call at a time, so counters arrive in order
 
   // `staff` is the Authorization header the kiosk page sent; it is passed on and never stored.
-  function callBackend(route, body, staff, idempotencyKey) {
+  function callBackend(route, body, staff, idempotencyKey, timeoutMs = 20_000) {
     const run = queue.then(async () => {
       config.counter = (config.counter || 0) + 1;
       saveConfig(config);
@@ -46,7 +46,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
           ...(idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {}),
         },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(20_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
       return { status: res.status, data: await res.json().catch(() => ({})) };
     });
@@ -111,7 +111,7 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
     },
   };
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     const origin = req.headers.origin;
     const send = (status, data) => {
       res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
@@ -151,6 +151,34 @@ function createAgent({ config, privateKey, saveConfig = () => {}, fetchImpl = fe
       }
     });
   });
+
+  // Heartbeat: a signed no-op (same key, same counter, same queue as every other call, so it never disturbs their order). It lets the
+  // server, and the Manager Kiosks tab, tell that this PC's agent reached the server recently. It says nothing about the printer or
+  // the scanner. A failure is never thrown, and logged once per change, so a network outage does not fill the log.
+  let lastBeat = null; // 'ok' | 'down' | 'refused 423' ...: logged only when it changes
+  let timer = null;
+  const note = (state) => {
+    if (state === lastBeat) return;
+    lastBeat = state;
+    console.log(state === 'ok' ? 'Heartbeat: server reached.' : state === 'down' ? 'Heartbeat: server not reachable.' : `Heartbeat ${state}.`);
+  };
+  async function beat() {
+    try {
+      const { status } = await callBackend('/api/kiosk/heartbeat', { agentVersion: VERSION }, null, undefined, 8_000);
+      note(status === 200 ? 'ok' : `refused (${status})`);
+      return status;
+    } catch {
+      note('down');
+      return 0;
+    }
+  }
+  server.beat = beat;
+  server.startHeartbeat = (ms = 60_000) => {
+    if (!timer) { timer = setInterval(beat, ms); beat(); }
+    return server;
+  };
+  server.on('close', () => { clearInterval(timer); timer = null; });
+  return server;
 }
 
 const readConfig = () => JSON.parse(fs.readFileSync(CONFIG, 'utf8'));
@@ -187,8 +215,11 @@ if (require.main === module) {
     console.error('Not enrolled. Run: node agent.js enroll <setupCode> --backend <url>');
     process.exit(1);
   } else {
-    createAgent({ config: readConfig(), privateKey: fs.readFileSync(KEY, 'utf8'), saveConfig: writeConfig })
-      .listen(PORT, '127.0.0.1', () => console.log(`Kiosk agent on http://127.0.0.1:${PORT}`));
+    const agent = createAgent({ config: readConfig(), privateKey: fs.readFileSync(KEY, 'utf8'), saveConfig: writeConfig });
+    agent.listen(PORT, '127.0.0.1', () => {
+      console.log(`Kiosk agent on http://127.0.0.1:${PORT}`);
+      agent.startHeartbeat();
+    });
   }
 }
 
