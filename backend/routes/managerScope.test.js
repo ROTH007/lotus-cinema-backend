@@ -35,7 +35,7 @@ function testDb({ cinemaColumn = true } = {}) {
   const raw = new Database(':memory:');
   raw.exec(`
     CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, email TEXT, role TEXT, full_name TEXT, phone TEXT,
-      created_at TEXT, picture_url TEXT, google_id TEXT, password_hash TEXT${cinemaColumn ? ', cinema_id INTEGER' : ''});
+      created_at TEXT, picture_url TEXT, google_id TEXT, password_hash TEXT${cinemaColumn ? ', cinema_id INTEGER' : ''}, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     INSERT INTO users (user_id, username, email, role) VALUES (1,'head','h@x','MANAGER'), (2,'m1','m1@x','MANAGER'),
       (3,'m2','m2@x','MANAGER'), (4,'boss','b@x','SUPERADMIN'), (5,'cust5','c5@x','CUSTOMER'), (6,'cust6','c6@x','CUSTOMER');
     ${cinemaColumn ? 'UPDATE users SET cinema_id = 1 WHERE user_id = 2; UPDATE users SET cinema_id = 2 WHERE user_id = 3;' : ''}

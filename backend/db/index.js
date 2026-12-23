@@ -86,6 +86,9 @@ async function initDb() {
   // Google sign-in: users.google_id + nullable password_hash.
   // SQLite demo only; Postgres (Neon) and Oracle use sql/google_auth.*.sql.
   if (!USE_ORACLE && !USE_POSTGRES) await ensureGoogleAuthSqlite(h);
+  // Account lifecycle (status, session version, forced password change): SQLite demo only; Postgres uses
+  // sql/account_lifecycle.postgres.sql and Oracle sql/account_lifecycle.oracle.sql, run by hand. Until they are, the API fails closed.
+  if (!USE_ORACLE && !USE_POSTGRES) require('../accounts/schema').ensureSqliteAccountColumns(h._raw);
   // Kiosk Phase 2 tables: SQLite demo only. Postgres uses sql/kiosk_phase2.postgres.sql, run by hand.
   if (!USE_ORACLE && !USE_POSTGRES) {
     const kiosk = require('../kiosk/schema');
@@ -609,7 +612,15 @@ async function createSchemaPg(handle) {
     created_at TEXT DEFAULT ${NOW},
     google_id TEXT UNIQUE,
     picture_url TEXT,
-    cinema_id INTEGER REFERENCES cinemas(cinema_id)
+    cinema_id INTEGER REFERENCES cinemas(cinema_id),
+    status TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','SUSPENDED','DEACTIVATED')),
+    token_version INTEGER NOT NULL DEFAULT 0,
+    must_change_password INTEGER NOT NULL DEFAULT 0 CHECK (must_change_password IN (0,1)),
+    password_expires_at TEXT,
+    password_changed_at TEXT,
+    status_reason TEXT CHECK (status_reason IS NULL OR length(status_reason) <= 500),
+    status_changed_at TEXT,
+    status_changed_by INTEGER REFERENCES users(user_id)
   );
   CREATE TABLE IF NOT EXISTS movies (
     movie_id SERIAL PRIMARY KEY,

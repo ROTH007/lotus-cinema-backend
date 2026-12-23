@@ -40,7 +40,7 @@ function freshDb(hook) {
   raw.exec(`
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     INSERT INTO cinemas VALUES (1,'Aeon'),(2,'Chip Mong');
-    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER REFERENCES cinemas(cinema_id), full_name TEXT);
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER REFERENCES cinemas(cinema_id), full_name TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     INSERT INTO users (user_id, username, role, cinema_id) VALUES (1,'cashA','POS_STAFF',1),(2,'cashB','POS_STAFF',1),(3,'cashC','POS_STAFF',2),
       (4,'mgr1','MANAGER',1),(5,'head','MANAGER',NULL),(6,'boss','SUPERADMIN',NULL),(7,'cust','CUSTOMER',NULL),
       (8,'nocin','POS_STAFF',NULL),(9,'ticket','TICKET_STAFF',NULL),(10,'mgr2','MANAGER',2);

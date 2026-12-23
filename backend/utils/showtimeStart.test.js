@@ -18,7 +18,7 @@ const START = Date.parse('2026-12-20T19:00:00+07:00');
 
 function testDb() {
   const raw = new Database(':memory:');
-  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT);
+  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     CREATE TABLE showtimes (showtime_id INTEGER PRIMARY KEY, show_date TEXT, start_time TEXT);
     CREATE TABLE show_seats (show_seat_id INTEGER PRIMARY KEY, showtime_id INTEGER, status TEXT, price REAL);
     CREATE TABLE bookings (booking_id INTEGER PRIMARY KEY, booking_ref TEXT, user_id INTEGER, showtime_id INTEGER,
@@ -27,7 +27,7 @@ function testDb() {
     CREATE TABLE tickets (ticket_id INTEGER PRIMARY KEY, booking_id INTEGER, booking_seat_id INTEGER, qr_code TEXT);
     CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, booking_id INTEGER, method TEXT, txn_ref TEXT, amount REAL,
       khqr_string TEXT, payment_status TEXT, expires_at TEXT);
-    INSERT INTO users VALUES (1, 'CUSTOMER');
+    INSERT INTO users (user_id, role) VALUES (1, 'CUSTOMER');
     INSERT INTO showtimes VALUES (10, '2026-12-20', '19:00');
     INSERT INTO show_seats VALUES (100, 10, 'AVAILABLE', 5);`);
   return {

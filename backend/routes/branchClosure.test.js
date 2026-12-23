@@ -16,6 +16,10 @@ function fakeQuery(sql, args) {
   if (state.missingTable && q.includes('branch_closure_requests')) {
     throw new Error('relation "branch_closure_requests" does not exist');
   }
+  if (q.startsWith('SELECT user_id, role, status')) { // what `auth` reads for every request
+    const u = state.users[args[0]];
+    return { get: () => (u ? { user_id: args[0], role: u.role, cinema_id: u.cinema_id ?? null, status: 'ACTIVE', token_version: 0, must_change_password: 0, password_expires_at: null } : undefined) };
+  }
   if (q.startsWith('SELECT role, cinema_id FROM users')) {
     const u = state.users[args[0]];
     return { get: () => (u ? { role: u.role, cinema_id: u.cinema_id ?? null } : undefined) };

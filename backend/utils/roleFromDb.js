@@ -3,8 +3,7 @@
 // access after a role change. Use after `auth` (which sets req.user):
 //   router.post('/x', auth, requireRoleFromDb(ROLES.SUPERADMIN), handler)
 //
-// Fails closed: a missing user, a bad id, or a database error all deny access.
-const { getDb } = require('../db');
+// Fails closed: a missing user, a bad id, or no account loaded by `auth` all deny access.
 const { ALL_ROLES } = require('../config/roles');
 const { securityEvent } = require('./securityLog');
 
@@ -15,18 +14,10 @@ function requireRoleFromDb(...allowed) {
   }
 
   return async function roleFromDbGate(req, res, next) {
-    // Only the signed token's id is trusted to identify the user. Its role claim is ignored.
+    // `auth` has already read the account from the database (status, session version, role). Without it, nothing is let through.
     const id = req.user && req.user.id;
-    if (!Number.isInteger(id) || id <= 0) return res.status(401).json({ error: 'Not logged in' });
-
-    let row;
-    try {
-      row = await getDb().prepare('SELECT role FROM users WHERE user_id = ?').get(id);
-    } catch {
-      return res.status(503).json({ error: 'Could not check your access. Please try again.' });
-    }
-
-    if (!row) return res.status(401).json({ error: 'Not logged in' });
+    const row = req.account;
+    if (!Number.isInteger(id) || id <= 0 || !row || Number(row.user_id) !== id) return res.status(401).json({ error: 'Not logged in' });
     if (!allowed.includes(row.role)) {
       securityEvent('ACCESS_DENIED', { userId: id, ip: req.ip, severity: 'WARN', detail: { role: row.role, method: req.method, path: req.baseUrl + req.path } });
       return res.status(403).json({ error: 'Not allowed for your role.' });

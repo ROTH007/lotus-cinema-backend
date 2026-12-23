@@ -26,7 +26,7 @@ function testDb({ withBranches = true } = {}) {
   raw.exec(`CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, tagline TEXT, overview TEXT,
       release_year INTEGER, release_date TEXT, runtime TEXT, rating REAL, language TEXT, production TEXT,
       base_price REAL, poster_url TEXT, banner_url TEXT, trailer_url TEXT, status TEXT);
-    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER);
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     CREATE TABLE genres (genre_id INTEGER PRIMARY KEY, genre_name TEXT, genre_name_km TEXT);
     CREATE TABLE movie_genres (movie_id INTEGER, genre_id INTEGER);
     CREATE TABLE reviews (user_id INTEGER, movie_id INTEGER, stars INTEGER, review_text TEXT, created_at TEXT);

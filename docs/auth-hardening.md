@@ -37,3 +37,5 @@ Each event is one JSON line on stdout (`{"security":"LOGIN_FAILED",...}`) and, f
 Never logged: passwords, tokens, or the text typed in the sign-in box (people paste passwords there). A 12-character hash of it identifies repeat attempts.
 
 The server no longer sends `X-Powered-By`.
+
+Account status, session revocation, temporary passwords and the 15-character password rule: see [account-lifecycle.md](account-lifecycle.md). Sign-in throttling and the audit events above apply to those flows too.

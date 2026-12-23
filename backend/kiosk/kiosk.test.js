@@ -238,6 +238,8 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 process.env.JWT_SECRET ||= 'test-only-secret';
+// `auth` now reads the account: a fake database with one active customer (user 1) is enough for the user-login half of this test.
+require.cache[require.resolve('../db')] = { exports: { getDb: () => ({ prepare: () => ({ get: async (id) => (id === 1 ? { user_id: 1, role: 'CUSTOMER', status: 'ACTIVE', token_version: 0, must_change_password: 0, password_expires_at: null, cinema_id: null } : undefined) }) }) } };
 const { auth, sign: signUser, requireKioskStaff } = require('../config/auth');
 const staffGate = require('./staffGate');
 

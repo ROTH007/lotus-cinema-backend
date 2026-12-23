@@ -8,11 +8,12 @@ const { auditUser, auditSystem } = require('./audit');
 
 const fingerprint = (text) => crypto.createHash('sha256').update(String(text).trim().toLowerCase()).digest('hex').slice(0, 12);
 
-function securityEvent(type, { userId = null, ip = null, severity = 'INFO', detail = {}, record = false } = {}) {
+// userId: who did it (or whose sign-in it was). entityId: the account the audit row is filed under (the target of an action), default userId.
+function securityEvent(type, { userId = null, entityId = userId, ip = null, severity = 'INFO', detail = {}, record = false } = {}) {
   console.log(JSON.stringify({ security: type, at: new Date().toISOString(), severity, userId, ip, ...detail }));
   if (!record) return Promise.resolve();
   return Promise.resolve()
-    .then(() => (userId ? auditUser(getDb(), userId, type, 'user', userId, detail, severity, ip) : auditSystem(getDb(), type, 'auth', null, { ...detail, ip }, severity)))
+    .then(() => (userId ? auditUser(getDb(), userId, type, 'user', entityId, detail, severity, ip) : auditSystem(getDb(), type, 'auth', null, { ...detail, ip }, severity)))
     .catch(() => {});
 }
 

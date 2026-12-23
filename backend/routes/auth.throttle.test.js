@@ -11,7 +11,7 @@ const raw = new Database(':memory:');
 const PW = 'correct-horse-battery';
 const hash = bcrypt.hashSync(PW, 4);
 raw.exec(`
-  CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, email TEXT, password_hash TEXT, role TEXT, full_name TEXT, phone TEXT, cinema_id INTEGER);
+  CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, email TEXT, password_hash TEXT, role TEXT, full_name TEXT, phone TEXT, cinema_id INTEGER, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
   CREATE TABLE audit_log (audit_id INTEGER PRIMARY KEY AUTOINCREMENT, actor_type TEXT, actor_id INTEGER, action TEXT, entity TEXT, entity_id INTEGER, severity TEXT, detail_json TEXT, ip TEXT, created_at TEXT);
 `);
 const ins = raw.prepare('INSERT INTO users (user_id,username,email,password_hash,role) VALUES (?,?,?,?,?)');

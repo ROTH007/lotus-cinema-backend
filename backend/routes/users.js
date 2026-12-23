@@ -9,7 +9,6 @@
 // The role is read from the database on every request (requireRoleFromDb). A SUPERADMIN cannot create or grant
 // SUPERADMIN here, cannot change a SUPERADMIN account, and cannot change their own role.
 const express = require('express');
-const bcrypt = require('bcryptjs');
 const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
@@ -17,6 +16,8 @@ const { requireRoleFromDb } = require('../utils/roleFromDb');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { isMissingColumn } = require('../utils/dbErrors');
 const { securityEvent } = require('../utils/securityLog');
+const { hashPassword, checkNewPassword } = require('../utils/password');
+const { TEMP_PASSWORD_HOURS } = require('../accounts/lifecycle');
 
 const router = asyncRouter(express.Router());
 const NOT_SET_UP = { error: 'Branch managers are not set up on this database yet. Run the users cinema SQL first.' };
@@ -67,9 +68,11 @@ router.get('/managers', ...gate, async (req, res) => {
 router.get('/staff', ...gate, async (req, res) => {
   try {
     const rows = await getDb()
-      .prepare('SELECT user_id, username, email, role, full_name, cinema_id FROM users WHERE role IN (?,?,?,?) ORDER BY user_id')
+      .prepare(`SELECT user_id, username, email, role, full_name, cinema_id, status, status_reason, status_changed_at, must_change_password, password_expires_at,
+          (SELECT MAX(a.created_at) FROM audit_log a WHERE a.entity = 'user' AND a.entity_id = users.user_id AND a.action = 'LOGIN_OK') AS last_sign_in
+        FROM users WHERE role IN (?,?,?,?) ORDER BY user_id`)
       .all(ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.SUPERADMIN);
-    res.json({ users: rows.map(toUser) });
+    res.json({ users: rows.map((r) => ({ ...toUser(r), status: r.status, statusReason: r.status_reason || null, statusChangedAt: r.status_changed_at || null, mustChangePassword: r.must_change_password === 1 || r.must_change_password === true, passwordExpiresAt: r.password_expires_at || null, lastSignInAt: r.last_sign_in || null })) });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
     throw e;
@@ -106,7 +109,9 @@ router.put('/:id/cinema', ...gate, async (req, res) => {
 router.post('/', ...gate, async (req, res) => {
   const { username, email, password, fullName, phone, role, cinemaId } = req.body || {};
   if (!username || !email || !password) return res.status(400).json({ error: 'Username, email and password are required' });
-  if (String(password).length < 8) return res.status(400).json({ error: 'Password must be at least 8 characters' });
+  if (typeof username !== 'string' || typeof email !== 'string') return res.status(400).json({ error: 'Username and email must be text' });
+  const weak = checkNewPassword(password, [username, email]);
+  if (weak) return res.status(400).json(weak);
   if (!CREATABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER, TICKET_STAFF or POS_STAFF' });
   if (tillBlocked(role)) return res.status(400).json(TILL_BLOCKED);
 
@@ -118,10 +123,11 @@ router.post('/', ...gate, async (req, res) => {
 
   try {
     const info = await db
-      .prepare('INSERT INTO users (username,email,password_hash,role,full_name,phone,cinema_id) VALUES (?,?,?,?,?,?,?)')
-      .run(username, email, bcrypt.hashSync(String(password), 10), role, fullName || null, phone || null, cinema.cinemaId);
+      .prepare('INSERT INTO users (username,email,password_hash,role,full_name,phone,cinema_id,must_change_password,password_expires_at,password_changed_at) VALUES (?,?,?,?,?,?,?,1,?,?)')
+      .run(username, email, await hashPassword(password), role, fullName || null, phone || null, cinema.cinemaId,
+        new Date(Date.now() + TEMP_PASSWORD_HOURS * 3600 * 1000).toISOString(), new Date().toISOString());
     const newId = Number(info.lastInsertRowid);
-    await securityEvent('USER_CREATED', { userId: req.user.id, ip: req.ip, record: true, detail: { newUserId: newId, role, cinemaId: cinema.cinemaId } });
+    await securityEvent('USER_CREATED', { userId: req.user.id, entityId: newId, ip: req.ip, record: true, detail: { newUserId: newId, role, cinemaId: cinema.cinemaId, temporaryPasswordHours: TEMP_PASSWORD_HOURS } });
     res.status(201).json({ ok: true, userId: newId });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
@@ -151,7 +157,7 @@ router.put('/:id/role', ...gate, async (req, res) => {
       .prepare('UPDATE users SET role = ?, cinema_id = ? WHERE user_id = ? AND role = ?')
       .run(role, cinema.cinemaId, userId, user.role);
     if (r.changes !== 1) return res.status(409).json({ error: 'The account changed. Refresh and try again.' });
-    await securityEvent('USER_ROLE_CHANGED', { userId: req.user.id, ip: req.ip, severity: 'WARN', record: true, detail: { targetUserId: userId, from: user.role, to: role, cinemaId: cinema.cinemaId } });
+    await securityEvent('USER_ROLE_CHANGED', { userId: req.user.id, entityId: userId, ip: req.ip, severity: 'WARN', record: true, detail: { targetUserId: userId, from: user.role, to: role, cinemaId: cinema.cinemaId } });
     res.json({ ok: true, userId, role, cinemaId: cinema.cinemaId });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);

@@ -24,7 +24,7 @@ const OTHER = K.newToken(); // cinema 2
 function testDb() {
   const raw = new Database(':memory:');
   raw.pragma('foreign_keys = OFF');
-  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER);
+  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, cinema_id INTEGER, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE halls (hall_id INTEGER PRIMARY KEY, cinema_id INTEGER, hall_name TEXT);
     CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, poster_url TEXT, runtime TEXT);

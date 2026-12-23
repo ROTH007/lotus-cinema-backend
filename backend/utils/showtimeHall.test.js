@@ -19,7 +19,7 @@ function testDb() {
   const raw = new Database(':memory:');
   raw.exec(`CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, runtime TEXT);
     CREATE TABLE showtimes (showtime_id INTEGER PRIMARY KEY, movie_id INTEGER, hall_id INTEGER, show_date TEXT, start_time TEXT);
-    CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT, cinema_id INTEGER);
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT, cinema_id INTEGER, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     INSERT INTO users (user_id, role) VALUES (1, 'MANAGER');
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     CREATE TABLE halls (hall_id INTEGER PRIMARY KEY, cinema_id INTEGER, hall_name TEXT, hall_type TEXT, floor INTEGER, capacity INTEGER);

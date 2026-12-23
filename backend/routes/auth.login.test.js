@@ -7,10 +7,11 @@ const express = require('express');
 
 process.env.JWT_SECRET ||= 'test-only-secret';
 const real = crypto.randomBytes(8).toString('hex');
+const OK = { status: 'ACTIVE', token_version: 0, must_change_password: 0, password_expires_at: null };
 const users = [
-  { user_id: 1, username: 'with-password', email: 'a@test.local', role: 'CUSTOMER', password_hash: bcrypt.hashSync(real, 4) },
-  { user_id: 2, username: 'google-null', email: 'b@test.local', role: 'CUSTOMER', password_hash: null },
-  { user_id: 3, username: 'google-empty', email: 'c@test.local', role: 'CUSTOMER', password_hash: '' },
+  { user_id: 1, username: 'with-password', email: 'a@test.local', role: 'CUSTOMER', password_hash: bcrypt.hashSync(real, 4), ...OK },
+  { user_id: 2, username: 'google-null', email: 'b@test.local', role: 'CUSTOMER', password_hash: null, ...OK },
+  { user_id: 3, username: 'google-empty', email: 'c@test.local', role: 'CUSTOMER', password_hash: '', ...OK },
 ];
 const fakeDb = {
   prepare: () => ({ get: async (a, b) => users.find((u) => u.email === a || u.username === b) }),

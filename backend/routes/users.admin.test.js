@@ -14,7 +14,7 @@ function testDb() {
   const raw = new Database(':memory:');
   raw.exec(`
     CREATE TABLE users (user_id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT, email TEXT, password_hash TEXT, role TEXT,
-      full_name TEXT, phone TEXT, cinema_id INTEGER);
+      full_name TEXT, phone TEXT, cinema_id INTEGER, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     INSERT INTO users (user_id, username, email, role) VALUES (1,'head','h@x','MANAGER'), (2,'m1','m1@x','MANAGER'),
       (4,'boss','b@x','SUPERADMIN'), (5,'cust','c@x','CUSTOMER'), (9,'staff','s@x','TICKET_STAFF'), (10,'till','t@x','POS_STAFF');
     UPDATE users SET cinema_id = 1 WHERE user_id = 2;
@@ -42,7 +42,7 @@ async function call(t, method, path, body, who = 4) {
   return { status: res.status, body: await res.json().catch(() => null) };
 }
 
-const NEW = { username: 'newmgr', email: 'n@x', password: 'long-enough-1', fullName: 'New', role: 'MANAGER', cinemaId: 2 };
+const NEW = { username: 'newmgr', email: 'n@x', password: 'long-enough-password-1', fullName: 'New', role: 'MANAGER', cinemaId: 2 };
 
 test('create: a SUPERADMIN adds a branch manager limited to a cinema', async (t) => {
   const r = await call(t, 'POST', '/', NEW);
@@ -60,6 +60,7 @@ test('create: SUPERADMIN, CUSTOMER and short passwords are refused; duplicates a
   assert.strictEqual((await call(t, 'POST', '/', { ...NEW, role: 'SUPERADMIN' })).status, 400);
   assert.strictEqual((await call(t, 'POST', '/', { ...NEW, role: 'CUSTOMER' })).status, 400);
   assert.strictEqual((await call(t, 'POST', '/', { ...NEW, password: 'short' })).status, 400);
+  assert.strictEqual((await call(t, 'POST', '/', { ...NEW, password: 'fourteen-chars' })).status, 400); // 14: the minimum is 15
   assert.strictEqual((await call(t, 'POST', '/', { ...NEW, username: 'm1' })).status, 409);
   assert.strictEqual((await call(t, 'POST', '/', { ...NEW, cinemaId: 99 })).status, 400);
 });
@@ -122,11 +123,11 @@ test('POS_STAFF accounts are refused on an Oracle database (the till is not buil
 });
 
 test('audit: creating an account and changing a role are written to the audit log, never a password', async (t) => {
-  await call(t, 'POST', '/', { ...NEW, password: 'long-enough-secret-9' });
+  await call(t, 'POST', '/', { ...NEW, password: 'long-enough-secret-pw-9' });
   const made = db.raw.prepare("SELECT * FROM audit_log WHERE action = 'USER_CREATED'").all();
   assert.strictEqual(made.length, 1);
   assert.strictEqual(made[0].actor_id, 4);
-  assert.ok(!JSON.stringify(db.raw.prepare('SELECT * FROM audit_log').all()).includes('long-enough-secret-9'));
+  assert.ok(!JSON.stringify(db.raw.prepare('SELECT * FROM audit_log').all()).includes('long-enough-secret-pw-9'));
   await call(t, 'PUT', '/10/role', { role: 'CUSTOMER' });
   const changed = db.raw.prepare("SELECT * FROM audit_log WHERE action = 'USER_ROLE_CHANGED'").all();
   assert.strictEqual(changed.length, 1);

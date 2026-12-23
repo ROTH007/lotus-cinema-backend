@@ -194,6 +194,8 @@ async function approverAction(req, res, kind) {
       if (kind === 'approve') {
         const sale = await db.prepare('SELECT status FROM pos_sales WHERE sale_id = ?').get(row.sale_id);
         if (!sale || sale.status === 'VOIDED') throw fail(409, { error: 'This sale was already voided.', code: 'ALREADY_VOIDED' });
+        // An approval is handed to the cashier to complete. A suspended or deactivated cashier cannot, so it would be stranded.
+        if (!(await activeCashierHere(db, row.requested_by, row.cinema_id))) throw fail(409, { error: 'The cashier who asked cannot act now (suspended, deactivated or moved). Reject this request, or wait until the account is active again.', code: 'CASHIER_NOT_ACTIVE' });
       }
       const at = nowIso();
       const sql =
@@ -226,9 +228,14 @@ router.post('/void-requests/:id/revoke', ...approvers, voidLimit, (req, res) => 
 
 /* ---------------- recovery: a stranded request, or a refund nobody can hand over ---------------- */
 
+// A POS_STAFF member of this cinema (what the database triggers check), and separately whether the account may act at all.
 const cashierHere = async (db, userId, cinemaId) => {
   const u = await db.prepare('SELECT user_id, role, cinema_id FROM users WHERE user_id = ?').get(userId);
   return !!u && u.role === ROLES.POS_STAFF && Number(u.cinema_id) === Number(cinemaId);
+};
+const activeCashierHere = async (db, userId, cinemaId) => {
+  const u = await db.prepare('SELECT user_id, role, cinema_id, status FROM users WHERE user_id = ?').get(userId);
+  return !!u && u.role === ROLES.POS_STAFF && Number(u.cinema_id) === Number(cinemaId) && u.status === 'ACTIVE';
 };
 
 // The cashiers an approver may hand a refund to.
@@ -237,7 +244,7 @@ router.get('/staff', ...approvers, async (req, res) => {
   const cinemaId = req.pos.cinemaId !== null ? req.pos.cinemaId : req.query.cinemaId !== undefined ? Number(req.query.cinemaId) : null;
   const db = getDb();
   const rows = await db
-    .prepare(`SELECT user_id, ${NAME('users')} AS name, cinema_id FROM users WHERE role = 'POS_STAFF' AND cinema_id IS NOT NULL${cinemaId !== null ? ' AND cinema_id = ?' : ''} ORDER BY name`)
+    .prepare(`SELECT user_id, ${NAME('users')} AS name, cinema_id FROM users WHERE role = 'POS_STAFF' AND status = 'ACTIVE' AND cinema_id IS NOT NULL${cinemaId !== null ? ' AND cinema_id = ?' : ''} ORDER BY name`)
     .all(...(cinemaId !== null ? [cinemaId] : []));
   res.json({ staff: rows.map((r) => ({ id: Number(r.user_id), name: r.name, cinemaId: Number(r.cinema_id) })) });
 });
@@ -258,7 +265,12 @@ router.post('/void-requests/:id/withdraw', ...approvers, voidLimit, async (req, 
       const row = await db.prepare('SELECT request_id, sale_id, cinema_id, requested_by, status FROM pos_void_requests WHERE request_id = ?').get(id);
       if (!row || !inScope(req, row.cinema_id)) throw fail(404, { error: 'Request not found', code: 'NOT_FOUND', refused: !!row });
       if (row.status !== 'PENDING' && row.status !== 'APPROVED') throw fail(409, { error: 'Only a request that is still open can be withdrawn.', code: 'NOT_OPEN', status: row.status });
-      if (await cashierHere(db, row.requested_by, row.cinema_id)) throw fail(409, { error: 'The cashier is still here: reject, revoke or reassign instead.', code: 'NOT_STRANDED' });
+      if (await cashierHere(db, row.requested_by, row.cinema_id)) {
+        const suspended = !(await activeCashierHere(db, row.requested_by, row.cinema_id));
+        throw fail(409, suspended
+          ? { error: 'The cashier is suspended or deactivated, but still belongs to this cinema: reject, revoke or reassign instead.', code: 'CASHIER_NOT_ACTIVE' }
+          : { error: 'The cashier is still here: reject, revoke or reassign instead.', code: 'NOT_STRANDED' });
+      }
       const done = await db
         .prepare("UPDATE pos_void_requests SET status = 'WITHDRAWN', closed_by = ?, closed_at = ?, closed_note = ? WHERE request_id = ? AND status IN ('PENDING','APPROVED')")
         .run(userId, nowIso(), note, id);
@@ -300,7 +312,7 @@ router.post('/void-requests/:id/reassign', ...approvers, voidLimit, async (req, 
       const holder = Number(row.assigned_to == null ? row.requested_by : row.assigned_to);
       if (assignTo === Number(row.requested_by)) throw fail(400, { error: 'The cashier who asked cannot be given it back.', code: 'BAD_ASSIGNEE' });
       if (assignTo === holder) throw fail(409, { error: 'That cashier already holds this refund.', code: 'SAME_ASSIGNEE' });
-      if (!(await cashierHere(db, assignTo, row.cinema_id))) throw fail(400, { error: 'The refund can only go to a POS_STAFF member of the same cinema.', code: 'BAD_ASSIGNEE' });
+      if (!(await activeCashierHere(db, assignTo, row.cinema_id))) throw fail(400, { error: 'The refund can only go to an active POS_STAFF member of the same cinema.', code: 'BAD_ASSIGNEE' });
       const at = nowIso();
       // the holder is part of the condition: if someone reassigned or confirmed meanwhile, this changes nothing
       const done = await db

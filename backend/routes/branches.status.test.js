@@ -14,8 +14,8 @@ const branches = require('./branches');
 function testDb({ withStatus = true } = {}) {
   const raw = new Database(':memory:');
   raw.exec(`CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
-    CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT);
-    INSERT INTO users VALUES (1, 'MANAGER'), (2, 'SUPERADMIN'), (3, 'CUSTOMER');
+    CREATE TABLE users (user_id INTEGER PRIMARY KEY, role TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
+    INSERT INTO users (user_id, role) VALUES (1, 'MANAGER'), (2, 'SUPERADMIN'), (3, 'CUSTOMER');
     CREATE TABLE branches (branch_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, address TEXT, address_km TEXT, phone TEXT,
       hours TEXT, hours_km TEXT, image_url TEXT, map_url TEXT, cinema_id INTEGER, is_active INTEGER, sort_order INTEGER, created_at TEXT
       ${withStatus ? ", status TEXT NOT NULL DEFAULT 'ACTIVE'" : ''});

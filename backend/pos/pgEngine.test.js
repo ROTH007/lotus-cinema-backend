@@ -20,7 +20,7 @@ test('POS migrations and routes on a real Postgres engine (PGlite)', { timeout: 
   // ---- stand-ins for what already exists on TEST
   await pg.exec(`
     CREATE TABLE cinemas (cinema_id SERIAL PRIMARY KEY, name TEXT); INSERT INTO cinemas (name) VALUES ('Aeon'),('Chip');
-    CREATE TABLE users (user_id SERIAL PRIMARY KEY, username TEXT UNIQUE, role TEXT DEFAULT 'CUSTOMER', cinema_id INTEGER REFERENCES cinemas(cinema_id), full_name TEXT);
+    CREATE TABLE users (user_id SERIAL PRIMARY KEY, username TEXT UNIQUE, role TEXT DEFAULT 'CUSTOMER', cinema_id INTEGER REFERENCES cinemas(cinema_id), full_name TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('CUSTOMER','MANAGER','TICKET_STAFF','SUPERADMIN'));
     INSERT INTO users (user_id, username, role, cinema_id) VALUES (1,'cashA','CUSTOMER',NULL),(2,'cashB','CUSTOMER',NULL),(3,'cashC','CUSTOMER',NULL),
       (4,'mgr1','MANAGER',1),(5,'head','MANAGER',NULL),(6,'boss','SUPERADMIN',NULL),(7,'cust','CUSTOMER',NULL),(10,'mgr2','MANAGER',2);
@@ -233,7 +233,7 @@ test('POS migrations and routes on a real Postgres engine (PGlite)', { timeout: 
   const freshR = new PGlite();
   await freshR.exec(`
     CREATE TABLE cinemas (cinema_id SERIAL PRIMARY KEY, name TEXT); INSERT INTO cinemas (name) VALUES ('Aeon');
-    CREATE TABLE users (user_id SERIAL PRIMARY KEY, username TEXT, role TEXT DEFAULT 'CUSTOMER', cinema_id INTEGER REFERENCES cinemas(cinema_id));
+    CREATE TABLE users (user_id SERIAL PRIMARY KEY, username TEXT, role TEXT DEFAULT 'CUSTOMER', cinema_id INTEGER REFERENCES cinemas(cinema_id), status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('CUSTOMER','MANAGER','TICKET_STAFF','SUPERADMIN'));
     CREATE TABLE concessions (item_id SERIAL PRIMARY KEY, name TEXT, price REAL);
     CREATE TABLE branches (branch_id SERIAL PRIMARY KEY, cinema_id INTEGER, status TEXT DEFAULT 'ACTIVE');
@@ -259,7 +259,7 @@ test('POS migrations and routes on a real Postgres engine (PGlite)', { timeout: 
   const stubs = (await pg.query("SELECT 1")).rows && null; void stubs;
   await fresh.exec(`
     CREATE TABLE cinemas (cinema_id SERIAL PRIMARY KEY, name TEXT); INSERT INTO cinemas (name) VALUES ('Aeon');
-    CREATE TABLE users (user_id SERIAL PRIMARY KEY, username TEXT, role TEXT DEFAULT 'CUSTOMER', cinema_id INTEGER REFERENCES cinemas(cinema_id));
+    CREATE TABLE users (user_id SERIAL PRIMARY KEY, username TEXT, role TEXT DEFAULT 'CUSTOMER', cinema_id INTEGER REFERENCES cinemas(cinema_id), status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('CUSTOMER','MANAGER','TICKET_STAFF','SUPERADMIN'));
     CREATE TABLE concessions (item_id SERIAL PRIMARY KEY, name TEXT, price REAL);
     CREATE TABLE branches (branch_id SERIAL PRIMARY KEY, cinema_id INTEGER, status TEXT DEFAULT 'ACTIVE');

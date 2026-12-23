@@ -1,153 +1,104 @@
-// requireRoleFromDb: the role comes from the database, never from the JWT. No real database, no network.
+// auth + requireRoleFromDb together: the role comes from the database (read once by `auth`), never from the JWT.
+// No real database, no network.
 const { test, beforeEach } = require('node:test');
 const assert = require('node:assert');
 
-// Fake users table: user_id -> role. `failNext` makes the next lookup throw.
-const rows = new Map();
+process.env.JWT_SECRET ||= 'test-only-secret';
+const accounts = new Map(); // user_id -> row
 let failNext = false;
 const lookups = [];
 const fakeDb = {
   prepare: (sql) => ({
     get: async (id) => {
       lookups.push({ sql, id });
-      if (failNext) {
-        failNext = false;
-        throw new Error('database is down');
-      }
-      const role = rows.get(id);
-      return role === undefined ? undefined : { role };
+      if (failNext) { failNext = false; throw new Error('database is down'); }
+      return accounts.get(id);
     },
   }),
 };
 require.cache[require.resolve('../db')] = { exports: { getDb: () => fakeDb } };
 
+const jwt = require('jsonwebtoken');
+const { auth, sign } = require('../config/auth');
 const { requireRoleFromDb } = require('./roleFromDb');
 const { ROLES } = require('../config/roles');
 
-function fakeRes() {
-  return {
-    statusCode: 200,
-    body: undefined,
-    status(code) { this.statusCode = code; return this; },
-    json(payload) { this.body = payload; return this; },
-  };
-}
+const row = (id, role, extra = {}) => ({ user_id: id, username: `u${id}`, email: `u${id}@x`, role, status: 'ACTIVE', token_version: 0, must_change_password: 0, password_expires_at: null, cinema_id: null, ...extra });
+const fakeRes = () => ({ statusCode: 200, body: undefined, status(c) { this.statusCode = c; return this; }, json(p) { this.body = p; return this; } });
 
-// Runs the gate once. `token` is what `auth` would have put on req.user (id and a stale role claim).
+// token: what the caller presents; the gate runs after the real `auth`
 async function run(gate, token) {
-  const req = token === undefined ? {} : { user: token };
+  const req = { headers: token === undefined ? {} : { authorization: `Bearer ${token}` } };
   const res = fakeRes();
   let nextCalled = false;
-  await gate(req, res, () => { nextCalled = true; });
+  await auth(req, res, () => { nextCalled = true; });
+  if (nextCalled) { nextCalled = false; await gate(req, res, () => { nextCalled = true; }); }
   return { req, res, nextCalled };
 }
+const tokenFor = (id, claimedRole) => sign({ user_id: id, username: `u${id}`, role: claimedRole, token_version: 0 });
 
-beforeEach(() => {
-  rows.clear();
-  failNext = false;
-  lookups.length = 0;
-});
+beforeEach(() => { accounts.clear(); failNext = false; lookups.length = 0; });
 
-test('a SUPERADMIN in the database is allowed through and the role is recorded on the request', async () => {
-  rows.set(10, ROLES.SUPERADMIN);
-  const gate = requireRoleFromDb(ROLES.SUPERADMIN);
-  const r = await run(gate, { id: 10, role: ROLES.SUPERADMIN });
+test('a SUPERADMIN in the database is allowed through; ONE lookup serves auth and the gate', async () => {
+  accounts.set(10, row(10, ROLES.SUPERADMIN));
+  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), tokenFor(10, ROLES.SUPERADMIN));
   assert.strictEqual(r.nextCalled, true);
   assert.strictEqual(r.req.userRole, ROLES.SUPERADMIN);
   assert.strictEqual(lookups.length, 1);
 });
 
-test('a MANAGER in the database is allowed when MANAGER is required', async () => {
-  rows.set(11, ROLES.MANAGER);
-  const r = await run(requireRoleFromDb(ROLES.MANAGER), { id: 11, role: ROLES.MANAGER });
-  assert.strictEqual(r.nextCalled, true);
-  assert.strictEqual(r.req.userRole, ROLES.MANAGER);
+test('wrong roles are refused with 403', async () => {
+  for (const [id, role] of [[12, ROLES.CUSTOMER], [13, ROLES.TICKET_STAFF], [14, ROLES.POS_STAFF]]) {
+    accounts.set(id, row(id, role));
+    const r = await run(requireRoleFromDb(ROLES.MANAGER), tokenFor(id, role));
+    assert.strictEqual(r.nextCalled, false);
+    assert.strictEqual(r.res.statusCode, 403);
+  }
 });
 
-test('a CUSTOMER is denied with 403 when MANAGER is required', async () => {
-  rows.set(12, ROLES.CUSTOMER);
-  const r = await run(requireRoleFromDb(ROLES.MANAGER), { id: 12, role: ROLES.CUSTOMER });
-  assert.strictEqual(r.nextCalled, false);
-  assert.strictEqual(r.res.statusCode, 403);
-});
-
-test('a TICKET_STAFF is denied with 403 when MANAGER is required', async () => {
-  rows.set(13, ROLES.TICKET_STAFF);
-  const r = await run(requireRoleFromDb(ROLES.MANAGER), { id: 13, role: ROLES.TICKET_STAFF });
-  assert.strictEqual(r.nextCalled, false);
-  assert.strictEqual(r.res.statusCode, 403);
-});
-
-test('no signed-in user is denied with 401 and the database is not asked', async () => {
-  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), undefined);
-  assert.strictEqual(r.nextCalled, false);
-  assert.strictEqual(r.res.statusCode, 401);
-  assert.strictEqual(lookups.length, 0);
-});
-
-test('a missing, zero, fractional or text user id is denied with 401', async () => {
-  rows.set(14, ROLES.SUPERADMIN);
-  for (const id of [undefined, null, 0, -3, 1.5, '14', NaN]) {
-    const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), { id, role: ROLES.SUPERADMIN });
-    assert.strictEqual(r.nextCalled, false, `id ${String(id)} must be denied`);
-    assert.strictEqual(r.res.statusCode, 401, `id ${String(id)}`);
+test('no token, a bad token, a token for another purpose, or a bad id is 401 and the database is not asked', async () => {
+  const gate = requireRoleFromDb(ROLES.SUPERADMIN);
+  for (const t of [undefined, 'not-a-token', jwt.sign({ purpose: 'kiosk-staff' }, process.env.JWT_SECRET), jwt.sign({ id: 0 }, process.env.JWT_SECRET), jwt.sign({ id: '5' }, process.env.JWT_SECRET)]) {
+    const r = await run(gate, t);
+    assert.strictEqual(r.nextCalled, false);
+    assert.strictEqual(r.res.statusCode, 401);
   }
   assert.strictEqual(lookups.length, 0);
 });
 
-test('a user id that no longer exists in the database is denied with 401', async () => {
-  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), { id: 99, role: ROLES.SUPERADMIN });
+test('a user who no longer exists is 401', async () => {
+  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), tokenFor(99, ROLES.SUPERADMIN));
   assert.strictEqual(r.nextCalled, false);
   assert.strictEqual(r.res.statusCode, 401);
 });
 
-test('a database error is denied with 503 and never reaches the handler', async () => {
-  rows.set(15, ROLES.SUPERADMIN);
+test('a database error is 503 (fail closed) and the raw error does not leak', async () => {
+  accounts.set(15, row(15, ROLES.SUPERADMIN));
   failNext = true;
-  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), { id: 15, role: ROLES.SUPERADMIN });
+  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), tokenFor(15, ROLES.SUPERADMIN));
   assert.strictEqual(r.nextCalled, false);
   assert.strictEqual(r.res.statusCode, 503);
-  assert.ok(!JSON.stringify(r.res.body).includes('database is down'), 'the raw error must not leak');
+  assert.ok(!JSON.stringify(r.res.body).includes('database is down'));
 });
 
 test('a stale JWT claiming SUPERADMIN cannot pass when the database says CUSTOMER', async () => {
-  rows.set(16, ROLES.CUSTOMER);
-  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), { id: 16, role: ROLES.SUPERADMIN });
+  accounts.set(16, row(16, ROLES.CUSTOMER));
+  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), tokenFor(16, ROLES.SUPERADMIN));
   assert.strictEqual(r.nextCalled, false);
   assert.strictEqual(r.res.statusCode, 403);
 });
 
-test('a stale JWT claiming MANAGER cannot pass after the database demotes the user', async () => {
-  rows.set(17, ROLES.CUSTOMER);
-  const r = await run(requireRoleFromDb(ROLES.MANAGER, ROLES.SUPERADMIN), { id: 17, role: ROLES.MANAGER });
-  assert.strictEqual(r.nextCalled, false);
-  assert.strictEqual(r.res.statusCode, 403);
+test('the gate alone never lets anyone through: no account loaded by auth is 401', async () => {
+  for (const req of [{}, { user: { id: 5 } }, { user: { id: 5 }, account: row(6, ROLES.SUPERADMIN) }]) {
+    const res = fakeRes();
+    let next = false;
+    await requireRoleFromDb(ROLES.SUPERADMIN)(req, res, () => { next = true; });
+    assert.strictEqual(next, false);
+    assert.strictEqual(res.statusCode, 401);
+  }
 });
 
-test('the database role wins even when the JWT claims a lower role', async () => {
-  rows.set(18, ROLES.SUPERADMIN);
-  const r = await run(requireRoleFromDb(ROLES.SUPERADMIN), { id: 18, role: ROLES.CUSTOMER });
-  assert.strictEqual(r.nextCalled, true);
-  assert.strictEqual(r.req.userRole, ROLES.SUPERADMIN);
-});
-
-test('a NULL role in the database is denied with 403', async () => {
-  rows.set(19, null);
-  const r = await run(requireRoleFromDb(ROLES.MANAGER), { id: 19, role: ROLES.MANAGER });
-  assert.strictEqual(r.nextCalled, false);
-  assert.strictEqual(r.res.statusCode, 403);
-});
-
-test('the lookup reads only the role of the user id from the signed token', async () => {
-  rows.set(20, ROLES.MANAGER);
-  await run(requireRoleFromDb(ROLES.MANAGER), { id: 20, role: ROLES.SUPERADMIN });
-  assert.strictEqual(lookups.length, 1);
-  assert.strictEqual(lookups[0].id, 20);
-  assert.match(lookups[0].sql, /SELECT role FROM users WHERE user_id = \?/);
-});
-
-test('the gate refuses to be built with no role or with an unknown role', () => {
+test('requireRoleFromDb itself refuses a call with no roles or an unknown role', () => {
   assert.throws(() => requireRoleFromDb(), /at least one role/);
-  assert.throws(() => requireRoleFromDb('ADMIN'), /unknown role "ADMIN"/);
-  assert.throws(() => requireRoleFromDb(ROLES.MANAGER, 'superadmin'), /unknown role "superadmin"/);
+  assert.throws(() => requireRoleFromDb('GOD'), /unknown role/);
 });

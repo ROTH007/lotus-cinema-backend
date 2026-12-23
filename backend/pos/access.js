@@ -1,5 +1,4 @@
 // Shared by the POS routes (sales, history, reports and voids): who is asking, and which sales they may see.
-const { getDb } = require('../db');
 const { auth } = require('../config/auth');
 const { ROLES } = require('../config/roles');
 
@@ -11,14 +10,8 @@ const bad = (res, status, code, error, extra) => res.status(status).json({ error
 function posAccess(...allowed) {
   return async function posGate(req, res, next) {
     const id = req.user && req.user.id;
-    if (!Number.isInteger(id) || id <= 0) return res.status(401).json({ error: 'Not logged in' });
-    let row;
-    try {
-      row = await getDb().prepare('SELECT role, cinema_id FROM users WHERE user_id = ?').get(id);
-    } catch {
-      return res.status(503).json({ error: 'Could not check your access. Please try again.' });
-    }
-    if (!row) return res.status(401).json({ error: 'Not logged in' });
+    const row = req.account; // read by `auth` in the same request (role, cinema, status): without it nothing is let through
+    if (!Number.isInteger(id) || id <= 0 || !row || Number(row.user_id) !== id) return res.status(401).json({ error: 'Not logged in' });
     if (!allowed.includes(row.role)) return res.status(403).json({ error: 'Not allowed for your role.' });
     const cinemaId = row.role !== ROLES.SUPERADMIN && row.cinema_id != null ? Number(row.cinema_id) : null;
     if (row.role === ROLES.POS_STAFF && cinemaId === null)

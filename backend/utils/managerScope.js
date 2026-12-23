@@ -8,37 +8,19 @@
 // Fails closed: no id -> 401, no such user -> 401, wrong role -> 403, any database error -> 503.
 // The one exception: a database without users.cinema_id (the sql/users_cinema_scope migration is not run yet)
 // reads as a head manager, with a warning in the log. It is detected only by isMissingColumn.
-const { getDb } = require('../db');
 const { ROLES } = require('../config/roles');
-const { isMissingColumn } = require('./dbErrors');
-
-async function readUser(id) {
-  try {
-    const row = await getDb().prepare('SELECT role, cinema_id FROM users WHERE user_id = ?').get(id);
-    return { row, cinemaColumn: true };
-  } catch (e) {
-    if (!isMissingColumn(e)) throw e;
-    console.warn('managerScope: users.cinema_id is missing (run sql/users_cinema_scope.postgres.sql). Every manager is treated as a head manager.');
-    return { row: await getDb().prepare('SELECT role FROM users WHERE user_id = ?').get(id), cinemaColumn: false };
-  }
-}
 
 // Sets req.userRole and req.scope = { cinemaId: number | null }. Use after `auth`.
 function scopedRole(...allowed) {
   if (allowed.length === 0) throw new Error('scopedRole needs at least one role');
   return async function scopeGate(req, res, next) {
     const id = req.user && req.user.id;
-    if (!Number.isInteger(id) || id <= 0) return res.status(401).json({ error: 'Not logged in' });
-    let found;
-    try {
-      found = await readUser(id);
-    } catch {
-      return res.status(503).json({ error: 'Could not check your access. Please try again.' });
-    }
-    if (!found.row) return res.status(401).json({ error: 'Not logged in' });
-    if (!allowed.includes(found.row.role)) return res.status(403).json({ error: 'Not allowed for your role.' });
-    const cinemaId = found.row.role === ROLES.MANAGER && found.row.cinema_id != null ? Number(found.row.cinema_id) : null;
-    req.userRole = found.row.role;
+    const row = req.account; // read by `auth` in the same request; without it nothing is let through
+    if (!Number.isInteger(id) || id <= 0 || !row || Number(row.user_id) !== id) return res.status(401).json({ error: 'Not logged in' });
+    if (row.cinemaColumn === false) console.warn('managerScope: users.cinema_id is missing (run sql/users_cinema_scope.postgres.sql). Every manager is treated as a head manager.');
+    if (!allowed.includes(row.role)) return res.status(403).json({ error: 'Not allowed for your role.' });
+    const cinemaId = row.role === ROLES.MANAGER && row.cinema_id != null ? Number(row.cinema_id) : null;
+    req.userRole = row.role;
     req.scope = { cinemaId };
     next();
   };

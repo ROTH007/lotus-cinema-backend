@@ -50,8 +50,8 @@ function countForged(ip) {
 
 // Role from the users table (not the token), so a demotion takes effect at once.
 const role = (...allowed) => async (req, res, next) => {
-  const user = await getDb().prepare('SELECT role FROM users WHERE user_id = ?').get(req.user.id);
-  if (!user || !allowed.includes(user.role)) return fail(res, 403, 'FORBIDDEN', 'You do not have access to this.');
+  const user = req.account; // read by `auth` in the same request
+  if (!user || Number(user.user_id) !== req.user?.id || !allowed.includes(user.role)) return fail(res, 403, 'FORBIDDEN', 'You do not have access to this.');
   req.userRole = user.role;
   next();
 };

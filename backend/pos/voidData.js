@@ -29,8 +29,10 @@ const requestView = (r) => ({
   assignedAt: r.assigned_at || null,
   assignedNote: r.assigned_note || null,
   refunder: { id: Number(r.assigned_to == null ? r.requested_by : r.assigned_to), name: r.assigned_to == null ? r.requester_name : r.assignee_name },
-  requesterActive: Number(r.requester_active) > 0,
-  refunderActive: Number(r.refunder_active) > 0,
+  requesterActive: Number(r.requester_active) > 0, // still a POS_STAFF member of this cinema (false only when moved or demoted: the request is stranded)
+  requesterStatus: r.requester_status, // ACTIVE | SUSPENDED | DEACTIVATED: a suspended or deactivated cashier cannot act, so approvers reject, revoke or reassign
+  refunderActive: Number(r.refunder_active) > 0, // a member AND an ACTIVE account: the only person who can hand the cash back now
+  refunderStatus: r.refunder_status,
   voidId: idOrNull(r.void_id),
   voidReceiptNo: r.void_receipt_no || null,
 });
@@ -41,7 +43,8 @@ const REQUEST_SQL = `SELECT r.request_id, r.sale_id, r.cinema_id, r.requested_by
   s.receipt_no, s.total_cents, ${NAME('ru')} AS requester_name, ${NAME('du')} AS decider_name, ${NAME('cu')} AS closer_name,
   ${NAME('au')} AS assignee_name, ${NAME('bu')} AS assigner_name,
   CASE WHEN ru.role = 'POS_STAFF' AND ru.cinema_id = r.cinema_id THEN 1 ELSE 0 END AS requester_active,
-  CASE WHEN COALESCE(au.role, ru.role) = 'POS_STAFF' AND COALESCE(au.cinema_id, ru.cinema_id) = r.cinema_id THEN 1 ELSE 0 END AS refunder_active,
+  CASE WHEN COALESCE(au.role, ru.role) = 'POS_STAFF' AND COALESCE(au.cinema_id, ru.cinema_id) = r.cinema_id AND COALESCE(au.status, ru.status) = 'ACTIVE' THEN 1 ELSE 0 END AS refunder_active,
+  ru.status AS requester_status, COALESCE(au.status, ru.status) AS refunder_status,
   v.void_id, v.void_receipt_no
   FROM pos_void_requests r
   JOIN pos_sales s ON s.sale_id = r.sale_id

@@ -15,7 +15,7 @@ const bookings = require('../routes/bookings');
 
 function testDb({ withBranches = true } = {}) {
   const raw = new Database(':memory:');
-  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT);
+  raw.exec(`CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT, status TEXT NOT NULL DEFAULT 'ACTIVE', token_version INTEGER NOT NULL DEFAULT 0, must_change_password INTEGER NOT NULL DEFAULT 0, password_expires_at TEXT, password_changed_at TEXT, status_reason TEXT, status_changed_at TEXT, status_changed_by INTEGER);
     CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, tagline TEXT, overview TEXT,
       release_year INTEGER, release_date TEXT, runtime TEXT, rating REAL, language TEXT, production TEXT,
       base_price REAL, poster_url TEXT, banner_url TEXT, trailer_url TEXT, status TEXT);
@@ -37,7 +37,7 @@ function testDb({ withBranches = true } = {}) {
       khqr_string TEXT, payment_status TEXT, expires_at TEXT);
     CREATE TABLE concessions (item_id INTEGER PRIMARY KEY, name TEXT, name_km TEXT, item_size TEXT);
     CREATE TABLE booking_concessions (booking_id INTEGER, item_id INTEGER, quantity INTEGER, unit_price REAL);
-    INSERT INTO users VALUES (1, 'u', 'CUSTOMER');
+    INSERT INTO users (user_id, username, role) VALUES (1, 'u', 'CUSTOMER');
     INSERT INTO movies (movie_id, title, status) VALUES (1, 'M', 'NOW_SHOWING');
     INSERT INTO cities VALUES (1, 'Phnom Penh');
     INSERT INTO cinemas VALUES (1, 1, 'Cinema One'), (2, 1, 'Cinema Two');

@@ -2,7 +2,9 @@ const express = require('express');
 const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
 const { getDb } = require('../db');
-const { sign, auth } = require('../config/auth');
+const { sign, auth, authForPasswordChange } = require('../config/auth');
+const { evaluateAccount, assertSecurityFields, AccountCheckUnavailable, isOn } = require('../accounts/account');
+const { hashPassword, verifyPassword, checkNewPassword } = require('../utils/password');
 const { createLoginThrottle } = require('../utils/loginThrottle');
 const { securityEvent, fingerprint } = require('../utils/securityLog');
 
@@ -13,12 +15,20 @@ const throttle = createLoginThrottle();
 // Compared when the account does not exist or has no password, so a missing account costs the same time as a wrong password.
 const DUMMY_HASH = bcrypt.hashSync(require('crypto').randomBytes(12).toString('hex'), 10);
 const TOO_MANY = 'Too many sign-in attempts. Please wait a few minutes and try again.';
+// The account's security columns are missing or the database could not be read: refuse, never guess.
+const unavailable = (res, e) => {
+  console.error('[auth] account check unavailable:', e && e.message);
+  return res.status(503).json({ error: 'Could not check your account. Please try again.', code: 'ACCOUNT_CHECK_UNAVAILABLE' });
+};
+const session = (user) => ({ token: sign(user), user: publicUser(user), mustChangePassword: isOn(user.must_change_password) });
 
 // POST /api/auth/register  (always creates a CUSTOMER)
 router.post('/register', async (req, res) => {
   const { username, email, password, fullName, phone } = req.body || {};
-  if (!username || !email || !password)
+  if (typeof username !== 'string' || typeof email !== 'string' || !username || !email || typeof password !== 'string' || !password)
     return res.status(400).json({ error: 'Username, email and password are required' });
+  const weak = checkNewPassword(password, [username, email]);
+  if (weak) return res.status(400).json(weak);
   const db = getDb();
   const exists = await db
     .prepare('SELECT 1 FROM users WHERE email = ? OR username = ?')
@@ -29,11 +39,12 @@ router.post('/register', async (req, res) => {
     .prepare(
       'INSERT INTO users (username,email,password_hash,role,full_name,phone) VALUES (?,?,?,?,?,?)'
     )
-    .run(username, email, bcrypt.hashSync(password, 10), 'CUSTOMER', fullName || null, phone || null);
+    .run(username, email, await hashPassword(password), 'CUSTOMER', fullName || null, phone || null);
 
   const user = await db
     .prepare('SELECT * FROM users WHERE user_id = ?').get(info.lastInsertRowid);
-  res.json({ token: sign(user), user: publicUser(user) });
+  try { assertSecurityFields(user); } catch (e) { return unavailable(res, e); }
+  res.json(session(user));
 });
 
 // POST /api/auth/login  (works for both manager and customer)
@@ -47,6 +58,7 @@ router.post('/login', async (req, res) => {
   const user = await db
     .prepare('SELECT * FROM users WHERE email = ? OR username = ?')
     .get(email, email);
+  if (user) { try { assertSecurityFields(user); } catch (e) { return unavailable(res, e); } }
   // One counter per account however it was typed (email or username); a name nobody has is counted by what was typed.
   const account = user ? `u:${user.user_id}` : `n:${email.trim().toLowerCase().slice(0, 200)}`;
   const who = { userId: user ? Number(user.user_id) : null, ip: req.ip };
@@ -60,16 +72,55 @@ router.post('/login', async (req, res) => {
     return res.status(429).json({ error: TOO_MANY });
   }
 
-  const match = bcrypt.compareSync(password, user && user.password_hash ? user.password_hash : DUMMY_HASH);
+  const match = await verifyPassword(password, user && user.password_hash ? user.password_hash : DUMMY_HASH);
   if (!user || !user.password_hash || !match) {
     const locked = throttle.fail(req.ip, account);
     await securityEvent('LOGIN_FAILED', { ...who, severity: 'WARN', detail, record: staff });
     if (locked) await securityEvent('LOGIN_LOCKED', { ...who, severity: 'ALERT', detail: { ...detail, scope: locked }, record: true });
     return res.status(401).json({ error: 'Wrong email or password' });
   }
+  // The right password, so it is safe to say why the account cannot be used. A temporary-password account may sign in (to
+  // replace the password, nothing else: `auth` enforces that on every route); an expired temporary password may not.
+  const denied = evaluateAccount(user, null, { allowPasswordChange: true });
+  if (denied) {
+    await securityEvent('LOGIN_BLOCKED_STATUS', { ...who, severity: 'WARN', detail: { ...detail, code: denied.code }, record: staff });
+    return res.status(denied.status).json({ error: denied.error, code: denied.code });
+  }
   throttle.ok(req.ip, account);
-  await securityEvent('LOGIN_OK', { ...who, detail: { role: user.role }, record: staff });
-  res.json({ token: sign(user), user: publicUser(user) });
+  await securityEvent('LOGIN_OK', { ...who, detail: { role: user.role, temporaryPassword: isOn(user.must_change_password) }, record: staff });
+  res.json(session(user));
+});
+
+// POST /api/auth/change-password  { currentPassword, newPassword }
+// The only route a temporary-password session may use. Ends every other session of the account and returns a fresh token.
+router.post('/change-password', authForPasswordChange, async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || !currentPassword || typeof newPassword !== 'string')
+    return res.status(400).json({ error: 'Current and new password are required', code: 'PASSWORD_REQUIRED' });
+  const db = getDb();
+  const row = await db.prepare('SELECT user_id, username, email, role, password_hash FROM users WHERE user_id = ?').get(req.user.id);
+  const account = `u:${req.user.id}`;
+  const gate = throttle.check(req.ip, account);
+  if (gate.blocked) {
+    res.set('Retry-After', String(gate.retryAfter));
+    return res.status(429).json({ error: TOO_MANY });
+  }
+  if (!row || !row.password_hash || !(await verifyPassword(currentPassword, row.password_hash))) {
+    throttle.fail(req.ip, account);
+    await securityEvent('PASSWORD_CHANGE_FAILED', { userId: req.user.id, ip: req.ip, severity: 'WARN', record: row && row.role !== 'CUSTOMER' });
+    return res.status(403).json({ error: 'The current password is not right.', code: 'WRONG_PASSWORD' }); // 403, not 401: the browser must not sign the person out
+  }
+  const weak = checkNewPassword(newPassword, [row.username, row.email, currentPassword]);
+  if (weak) return res.status(400).json(weak);
+  const hash = await hashPassword(newPassword);
+  const done = await db
+    .prepare('UPDATE users SET password_hash = ?, must_change_password = 0, password_expires_at = NULL, password_changed_at = ?, token_version = token_version + 1 WHERE user_id = ? AND password_hash = ?')
+    .run(hash, new Date().toISOString(), req.user.id, row.password_hash);
+  if (done.changes !== 1) return res.status(409).json({ error: 'The password changed at the same moment. Try again.', code: 'CHANGED' });
+  throttle.ok(req.ip, account);
+  await securityEvent('PASSWORD_CHANGED', { userId: req.user.id, ip: req.ip, record: row.role !== 'CUSTOMER' });
+  const fresh = await db.prepare('SELECT * FROM users WHERE user_id = ?').get(req.user.id);
+  res.json(session(fresh));
 });
 
 // ---- Google sign-in ------------------------------------------------------
@@ -130,6 +181,15 @@ router.post('/google', async (req, res) => {
   };
 
   let user = await find();
+  if (user) {
+    // Same rules as the password sign-in, checked BEFORE Google is linked to the account or anything is updated.
+    try { assertSecurityFields(user); } catch (e) { return unavailable(res, e); }
+    const denied = evaluateAccount(user, null); // also refuses an account on a temporary password: it must sign in with that password
+    if (denied) {
+      await securityEvent('LOGIN_BLOCKED_STATUS', { userId: Number(user.user_id), ip: req.ip, severity: 'WARN', detail: { method: 'google', code: denied.code }, record: user.role !== 'CUSTOMER' });
+      return res.status(denied.status).json({ error: denied.error, code: denied.code });
+    }
+  }
   if (user && user.google_id && user.google_id !== payload.sub)
     return res.status(409).json({ error: 'This email is linked to a different Google account' });
   if (user && !user.google_id) {
@@ -158,7 +218,8 @@ router.post('/google', async (req, res) => {
       if (!user) throw err;
     }
   }
-  res.json({ token: sign(user), user: publicUser(user) });
+  try { assertSecurityFields(user); } catch (e) { return unavailable(res, e); }
+  res.json(session(user));
 });
 
 // GET /api/auth/me
