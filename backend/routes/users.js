@@ -16,6 +16,7 @@ const { ROLES } = require('../config/roles');
 const { requireRoleFromDb } = require('../utils/roleFromDb');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { isMissingColumn } = require('../utils/dbErrors');
+const { securityEvent } = require('../utils/securityLog');
 
 const router = asyncRouter(express.Router());
 const NOT_SET_UP = { error: 'Branch managers are not set up on this database yet. Run the users cinema SQL first.' };
@@ -119,7 +120,9 @@ router.post('/', ...gate, async (req, res) => {
     const info = await db
       .prepare('INSERT INTO users (username,email,password_hash,role,full_name,phone,cinema_id) VALUES (?,?,?,?,?,?,?)')
       .run(username, email, bcrypt.hashSync(String(password), 10), role, fullName || null, phone || null, cinema.cinemaId);
-    res.status(201).json({ ok: true, userId: Number(info.lastInsertRowid) });
+    const newId = Number(info.lastInsertRowid);
+    await securityEvent('USER_CREATED', { userId: req.user.id, ip: req.ip, record: true, detail: { newUserId: newId, role, cinemaId: cinema.cinemaId } });
+    res.status(201).json({ ok: true, userId: newId });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
     throw e;
@@ -148,6 +151,7 @@ router.put('/:id/role', ...gate, async (req, res) => {
       .prepare('UPDATE users SET role = ?, cinema_id = ? WHERE user_id = ? AND role = ?')
       .run(role, cinema.cinemaId, userId, user.role);
     if (r.changes !== 1) return res.status(409).json({ error: 'The account changed. Refresh and try again.' });
+    await securityEvent('USER_ROLE_CHANGED', { userId: req.user.id, ip: req.ip, severity: 'WARN', record: true, detail: { targetUserId: userId, from: user.role, to: role, cinemaId: cinema.cinemaId } });
     res.json({ ok: true, userId, role, cinemaId: cinema.cinemaId });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);

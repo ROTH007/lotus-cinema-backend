@@ -19,10 +19,11 @@ function testDb() {
       (4,'boss','b@x','SUPERADMIN'), (5,'cust','c@x','CUSTOMER'), (9,'staff','s@x','TICKET_STAFF'), (10,'till','t@x','POS_STAFF');
     UPDATE users SET cinema_id = 1 WHERE user_id = 2;
     UPDATE users SET cinema_id = 2 WHERE user_id = 10;
+    CREATE TABLE audit_log (audit_id INTEGER PRIMARY KEY AUTOINCREMENT, actor_type TEXT, actor_id INTEGER, action TEXT, entity TEXT, entity_id INTEGER, severity TEXT, detail_json TEXT, ip TEXT, created_at TEXT);
     CREATE TABLE cinemas (cinema_id INTEGER PRIMARY KEY, name TEXT);
     INSERT INTO cinemas VALUES (1, 'One'), (2, 'Two');
   `);
-  return { prepare: (sql) => raw.prepare(sql) };
+  return { prepare: (sql) => raw.prepare(sql), raw };
 }
 
 async function call(t, method, path, body, who = 4) {
@@ -118,4 +119,16 @@ test('POS_STAFF accounts are refused on an Oracle database (the till is not buil
   assert.deepStrictEqual([move.status, move.body.code], [400, 'POS_NOT_SUPPORTED']);
   assert.strictEqual((await call(t, 'POST', '/', NEW)).status, 201); // a manager is still fine
   assert.strictEqual((await call(t, 'PUT', '/5/role', { role: 'TICKET_STAFF' })).status, 200);
+});
+
+test('audit: creating an account and changing a role are written to the audit log, never a password', async (t) => {
+  await call(t, 'POST', '/', { ...NEW, password: 'long-enough-secret-9' });
+  const made = db.raw.prepare("SELECT * FROM audit_log WHERE action = 'USER_CREATED'").all();
+  assert.strictEqual(made.length, 1);
+  assert.strictEqual(made[0].actor_id, 4);
+  assert.ok(!JSON.stringify(db.raw.prepare('SELECT * FROM audit_log').all()).includes('long-enough-secret-9'));
+  await call(t, 'PUT', '/10/role', { role: 'CUSTOMER' });
+  const changed = db.raw.prepare("SELECT * FROM audit_log WHERE action = 'USER_ROLE_CHANGED'").all();
+  assert.strictEqual(changed.length, 1);
+  assert.deepStrictEqual(JSON.parse(changed[0].detail_json), { targetUserId: 10, from: 'POS_STAFF', to: 'CUSTOMER', cinemaId: null });
 });

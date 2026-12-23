@@ -3,9 +3,16 @@ const bcrypt = require('bcryptjs');
 const { OAuth2Client } = require('google-auth-library');
 const { getDb } = require('../db');
 const { sign, auth } = require('../config/auth');
+const { createLoginThrottle } = require('../utils/loginThrottle');
+const { securityEvent, fingerprint } = require('../utils/securityLog');
 
 const { asyncRouter } = require('../utils/asyncHandler');
 const router = asyncRouter(express.Router());
+
+const throttle = createLoginThrottle();
+// Compared when the account does not exist or has no password, so a missing account costs the same time as a wrong password.
+const DUMMY_HASH = bcrypt.hashSync(require('crypto').randomBytes(12).toString('hex'), 10);
+const TOO_MANY = 'Too many sign-in attempts. Please wait a few minutes and try again.';
 
 // POST /api/auth/register  (always creates a CUSTOMER)
 router.post('/register', async (req, res) => {
@@ -30,19 +37,38 @@ router.post('/register', async (req, res) => {
 });
 
 // POST /api/auth/login  (works for both manager and customer)
+// Every failure says the same thing, whether the account is missing, has no password (Google sign-in) or the password is wrong.
 router.post('/login', async (req, res) => {
   const { email, password } = req.body || {};
-  if (!email || !password)
+  if (typeof email !== 'string' || typeof password !== 'string' || !email || !password)
     return res.status(400).json({ error: 'Email and password are required' });
   const db = getDb();
   // allow login by email OR username
   const user = await db
     .prepare('SELECT * FROM users WHERE email = ? OR username = ?')
     .get(email, email);
-  // No such user, or one with no password (Google sign-in accounts): the same answer as a wrong password,
-  // so nothing shows whether an account exists, and bcrypt never sees an empty hash.
-  if (!user || !user.password_hash || !bcrypt.compareSync(password, user.password_hash))
+  // One counter per account however it was typed (email or username); a name nobody has is counted by what was typed.
+  const account = user ? `u:${user.user_id}` : `n:${email.trim().toLowerCase().slice(0, 200)}`;
+  const who = { userId: user ? Number(user.user_id) : null, ip: req.ip };
+  const staff = !!user && user.role !== 'CUSTOMER'; // staff accounts also go to the audit log
+  const detail = { account: fingerprint(email) };
+
+  const gate = throttle.check(req.ip, account);
+  if (gate.blocked) {
+    securityEvent('LOGIN_THROTTLED', { ...who, severity: 'WARN', detail: { ...detail, scope: gate.scope } });
+    res.set('Retry-After', String(gate.retryAfter));
+    return res.status(429).json({ error: TOO_MANY });
+  }
+
+  const match = bcrypt.compareSync(password, user && user.password_hash ? user.password_hash : DUMMY_HASH);
+  if (!user || !user.password_hash || !match) {
+    const locked = throttle.fail(req.ip, account);
+    await securityEvent('LOGIN_FAILED', { ...who, severity: 'WARN', detail, record: staff });
+    if (locked) await securityEvent('LOGIN_LOCKED', { ...who, severity: 'ALERT', detail: { ...detail, scope: locked }, record: true });
     return res.status(401).json({ error: 'Wrong email or password' });
+  }
+  throttle.ok(req.ip, account);
+  await securityEvent('LOGIN_OK', { ...who, detail: { role: user.role }, record: staff });
   res.json({ token: sign(user), user: publicUser(user) });
 });
 
@@ -82,6 +108,7 @@ router.post('/google', async (req, res) => {
     // Couldn't reach Google for its keys: not the customer's fault, not a bad token.
     if (e?.name === 'GaxiosError' || /ENOTFOUND|ETIMEDOUT|ECONNRESET|EAI_AGAIN/.test(e?.code || ''))
       return res.status(503).json({ error: 'Could not reach Google. Please try again.' });
+    securityEvent('GOOGLE_LOGIN_FAILED', { ip: req.ip, severity: 'WARN' });
     return res.status(401).json({ error: BAD_GOOGLE });
   }
   if (!payload || payload.aud !== clientId || !GOOGLE_ISSUERS.includes(payload.iss) || !payload.sub)

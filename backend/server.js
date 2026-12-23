@@ -1,7 +1,7 @@
 require('dotenv').config({ quiet: true });   // loads backend/.env if present
 
 const express = require('express');
-const cors = require('cors');
+const { applySecurity } = require('./utils/security');
 const path = require('path');
 const { initDb, getDb, USE_ORACLE, USE_POSTGRES } = require('./db');
 const { releaseExpiredHolds } = require('./utils/bookingHolds');
@@ -9,7 +9,7 @@ const { releaseExpiredHolds } = require('./utils/bookingHolds');
 const app = express();
 // Render (and most hosts) put one proxy in front: trust it so req.ip is the real client IP
 app.set('trust proxy', 1);
-app.use(cors());
+applySecurity(app); // no X-Powered-By, CORS limited to CORS_ORIGINS
 app.use(express.json());
 
 // API routes

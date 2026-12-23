@@ -6,6 +6,7 @@
 // Fails closed: a missing user, a bad id, or a database error all deny access.
 const { getDb } = require('../db');
 const { ALL_ROLES } = require('../config/roles');
+const { securityEvent } = require('./securityLog');
 
 function requireRoleFromDb(...allowed) {
   if (allowed.length === 0) throw new Error('requireRoleFromDb needs at least one role');
@@ -26,7 +27,10 @@ function requireRoleFromDb(...allowed) {
     }
 
     if (!row) return res.status(401).json({ error: 'Not logged in' });
-    if (!allowed.includes(row.role)) return res.status(403).json({ error: 'Not allowed for your role.' });
+    if (!allowed.includes(row.role)) {
+      securityEvent('ACCESS_DENIED', { userId: id, ip: req.ip, severity: 'WARN', detail: { role: row.role, method: req.method, path: req.baseUrl + req.path } });
+      return res.status(403).json({ error: 'Not allowed for your role.' });
+    }
 
     req.userRole = row.role;
     next();
