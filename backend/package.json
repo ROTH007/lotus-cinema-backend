@@ -27,5 +27,10 @@
   },
   "devDependencies": {
     "@electric-sql/pglite": "^0.6.4"
+  },
+  "overrides": {
+    "bakong-khqr": {
+      "axios": "^0.36.0"
+    }
   }
 }
