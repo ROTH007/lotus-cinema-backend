@@ -1,0 +1,125 @@
+{
+  "note": "Advisories that already existed when the gate was introduced. The gate fails on any NEW high or critical advisory. Remove an entry when its package is fixed; never add one without a reason. Only ids, package and severity are kept here on purpose; triage notes live outside this public repository.",
+  "advisories": {
+    "GHSA-3g43-6gmg-66jw": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-3p68-rc4w-qgx5": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-43fc-jf86-j433": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-5c9x-8gcm-mpgx": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-62hf-57xw-28j9": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-6chq-wfr3-2hj9": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-7q8q-rj6j-mhjq": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-898c-q2cr-xwhg": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-fvcv-3m26-pcqx": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-hfxv-24rg-xrqf": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-j5f8-grm9-p9fc": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-jr5f-v2jv-69x6": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-m7pr-hjqh-92cm": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-mmx7-hfxf-jppx": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-p92q-9vqr-4j8v": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-pf86-5x62-jrwf": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-pjwm-pj3p-43mv": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-pmwg-cvhr-8vh7": {
+      "package": "axios",
+      "severity": "high",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-rfgr-cjwv-66j6": {
+      "package": "semver",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-vf2m-468p-8v99": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-w9j2-pvgh-6h63": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-wf5p-g6vw-rhxx": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-xhjh-pmcv-23jw": {
+      "package": "axios",
+      "severity": "low",
+      "firstRecorded": "2026-12-23"
+    },
+    "GHSA-xx6v-rp6x-q39c": {
+      "package": "axios",
+      "severity": "moderate",
+      "firstRecorded": "2026-12-23"
+    }
+  }
+}

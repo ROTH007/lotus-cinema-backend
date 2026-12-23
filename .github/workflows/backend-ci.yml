@@ -1,0 +1,81 @@
+# Backend CI: every test, on isolated databases only, plus a dependency security gate.
+# Actions are pinned to full commit SHAs (the comment shows the release); update them deliberately, never with a moving tag.
+# No secrets are used anywhere in this file. The tests use throw-away SQLite files and an in-memory Postgres (PGlite);
+# nothing here can reach Neon, Render or production. Never add a database URL to this workflow.
+name: Backend CI
+
+on:
+  push:
+    branches: [phase2, main]
+  pull_request:
+    branches: [phase2, main]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays: new advisories show up even when nobody pushes
+  workflow_dispatch:
+
+# No token permissions by default; each job asks only for what it needs.
+permissions: {}
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: backend
+
+jobs:
+  test:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Refuse to run next to a real database
+        working-directory: .
+        run: |
+          # print only the NAMES of offending variables, never their values
+          bad=$(env | grep -Ei 'postgres(ql)?://|neon\.tech|oracle://' | cut -d= -f1 || true)
+          if [ -n "$bad" ]; then
+            echo "A database URL is present in these environment variables: $bad. CI must only use isolated test databases." >&2
+            exit 1
+          fi
+          echo "no database URL in the environment"
+
+      - name: Every test file is in the npm test list
+        working-directory: .
+        run: |
+          missing=0
+          for f in $(git ls-files 'backend/*.test.js' 'kiosk-agent/*.test.js' | sed 's#^backend/##; s#^kiosk-agent/#../kiosk-agent/#'); do
+            grep -q -- "$f" backend/package.json || { echo "not run by npm test: $f" >&2; missing=1; }
+          done
+          exit $missing
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - run: npm ci
+      - run: npm test
+
+  audit:
+    name: Dependency audit (runtime packages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+      - run: npm run audit:gate # reads package-lock.json only; nothing is installed or run
