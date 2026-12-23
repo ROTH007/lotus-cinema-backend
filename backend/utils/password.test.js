@@ -28,6 +28,16 @@ test('older plain bcrypt hashes still verify; garbage never throws', async () =>
   assert.strictEqual(await verifyPassword(undefined, old), false);
 });
 
+test('existing accounts: an old Khmer or over-72-byte password still signs in exactly as before (plain bcrypt, same cut), and is not widened', async () => {
+  const khmer = 'ក'.repeat(30), long = 'y'.repeat(80);
+  for (const pw of [khmer, long]) {
+    const old = bcrypt.hashSync(pw, 4);
+    assert.ok(await verifyPassword(pw, old), 'the password the person actually types');
+    assert.ok(!(await verifyPassword(pw.slice(0, 5), old)), 'a prefix is not enough');
+  }
+  assert.ok(await verifyPassword(long + 'tail', bcrypt.hashSync(long, 4)), 'old hashes keep the old rule: text past byte 72 never mattered');
+});
+
 test('policy: 15 to 128 characters counted as characters, refused (never cut) outside that', () => {
   assert.strictEqual(checkNewPassword('a'.repeat(MIN_LENGTH)), null);
   assert.strictEqual(checkNewPassword('a'.repeat(MAX_LENGTH)), null);
