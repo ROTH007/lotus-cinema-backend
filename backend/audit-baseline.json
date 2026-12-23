@@ -91,11 +91,6 @@
       "severity": "high",
       "firstRecorded": "2026-12-23"
     },
-    "GHSA-rfgr-cjwv-66j6": {
-      "package": "semver",
-      "severity": "moderate",
-      "firstRecorded": "2026-12-23"
-    },
     "GHSA-vf2m-468p-8v99": {
       "package": "axios",
       "severity": "moderate",
