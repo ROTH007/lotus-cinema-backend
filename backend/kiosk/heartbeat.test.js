@@ -29,7 +29,7 @@ function testDb() {
     INSERT INTO users (user_id, username, role, cinema_id) VALUES (1, 'boss', 'MANAGER', NULL), (4, 'branch1', 'MANAGER', 1), (5, 'branch2', 'MANAGER', 2);
     INSERT INTO cinemas VALUES (1, 'One'), (2, 'Two');
     INSERT INTO branches (branch_id, name, address, cinema_id, is_active, sort_order) VALUES (1, 'B1', 'x', 1, 1, 0), (2, 'B2', 'x', 2, 1, 1);`);
-  const d = raw.prepare(`INSERT INTO kiosk_devices (device_id, label, status, cinema_id, public_key, created_by, created_at) VALUES (?, ?, ?, ?, ?, 1, 'x')`);
+  const d = raw.prepare(`INSERT INTO kiosk_devices (device_id, label, status, cinema_id, public_key, agent_version, created_by, created_at) VALUES (?, ?, ?, ?, ?, '0.2.0', 1, 'x')`);
   d.run(1, 'front', 'ACTIVE', 1, KEY.publicKey);
   d.run(2, 'waiting', 'NEEDS_BRANCH', null, KEY.publicKey);
   d.run(3, 'gone', 'REVOKED', 1, KEY.publicKey);
@@ -70,7 +70,7 @@ const advance = (t, ms) => t.mock.timers.setTime(Date.now() + ms);
 
 test('state rule: locked wins, then not-active, then Online (3 min), Stale (10 min), Offline', () => {
   const at = (s) => new Date(NOW - s * 1000).toISOString();
-  const d = (o) => ({ status: 'ACTIVE', last_seen_at: at(0), locked_until: null, ...o });
+  const d = (o) => ({ status: 'ACTIVE', last_seen_at: at(0), locked_until: null, agent_version: '0.2.0', ...o });
   assert.strictEqual(kioskState(d({}), NOW), 'ONLINE');
   assert.strictEqual(kioskState(d({ last_seen_at: at(180) }), NOW), 'ONLINE', 'exactly 3 minutes is still online');
   assert.strictEqual(kioskState(d({ last_seen_at: at(181) }), NOW), 'STALE');
@@ -82,6 +82,10 @@ test('state rule: locked wins, then not-active, then Online (3 min), Stale (10 m
   assert.strictEqual(kioskState(d({ locked_until: new Date(NOW - 1000).toISOString() }), NOW), 'ONLINE', 'an expired lock no longer counts');
   assert.strictEqual(kioskState(d({ status: 'REVOKED' }), NOW), 'INACTIVE');
   assert.strictEqual(kioskState(d({ status: 'NEEDS_BRANCH' }), NOW), 'INACTIVE');
+  for (const v of ['0.1.0', '', null, 'x']) assert.strictEqual(kioskState(d({ agent_version: v }), NOW), 'UNKNOWN', `agent ${v}: no heartbeat, so silence proves nothing`);
+  for (const v of ['0.2.0', '0.10.1', '1.0.0']) assert.strictEqual(kioskState(d({ agent_version: v }), NOW), 'ONLINE');
+  assert.strictEqual(kioskState(d({ agent_version: '0.1.0', status: 'REVOKED' }), NOW), 'INACTIVE');
+  assert.strictEqual(kioskState(d({ agent_version: '0.1.0', locked_until: new Date(NOW + 1000).toISOString() }), NOW), 'LOCKED');
   assert.strictEqual(lastContactSeconds(d({ last_seen_at: at(42) }), NOW), 42);
   assert.strictEqual(lastContactSeconds(d({ last_seen_at: null }), NOW), null);
 });

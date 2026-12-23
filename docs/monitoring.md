@@ -18,7 +18,7 @@ The deep check answer is cached for 10 seconds and shared by everyone who asks i
 Request counts, latency, error counts, event-loop delay, hold-sweep state and till activity live in the memory of the server process. They start again from zero when it restarts (a deploy, a crash, or a free host waking the service), and each instance counts for itself. Security events and kiosk states come from the database and are not reset. The response says so (`scope.processLocal`) and so does the screen. Nothing is written to the database; there are no new tables.
 
 ## Kiosk states (from `kiosk_devices.last_seen_at`, set by any signed kiosk request)
-`LOCKED` (a manager locked it) · `INACTIVE` (not set up, waiting for a branch, revoked) · `ONLINE` (heard within 3 minutes) · `STALE` (3 to 10 minutes) · `OFFLINE` (more than 10 minutes, or never). Online means the agent on that PC reached the server; it does not say the printer or scanner works.
+`LOCKED` (a manager locked it) · `INACTIVE` (not set up, waiting for a branch, revoked) · `UNKNOWN` (agent older than 0.2.0, sends no heartbeat: update it) · `ONLINE` (heard within 3 minutes) · `STALE` (3 to 10 minutes) · `OFFLINE` (more than 10 minutes, or never). Online means the agent on that PC reached the server; it does not say the printer or scanner works.
 
 ## Till activity
 `ACTIVE` (request in the last 2 minutes) · `IDLE` (2 to 15) · `QUIET` (more). It is the time of the till's last request. A quiet till may be idle, closed or offline: it is not a connectivity measure.

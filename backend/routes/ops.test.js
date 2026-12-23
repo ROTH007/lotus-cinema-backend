@@ -97,14 +97,15 @@ test('security summary: counts the last 24 hours and the last hour, flags bursts
   assert.ok(!('ip' in r.recent[0]) && !('detail_json' in r.recent[0]), 'no IP address, no detail text');
 });
 
-test('kiosk states in the summary: Online, Stale, Offline, Locked, and no keys', async (t) => {
+test('kiosk states in the summary: Online, Stale, Offline, Unknown (old agent), Locked, and no keys', async (t) => {
   const s = await setup(t);
-  const d = db.raw.prepare("INSERT INTO kiosk_devices (device_id, label, status, cinema_id, public_key, last_seen_at, created_by, created_at) VALUES (?, ?, 'ACTIVE', ?, 'k', ?, 1, 'x')");
+  const d = db.raw.prepare("INSERT INTO kiosk_devices (device_id, label, status, cinema_id, public_key, last_seen_at, agent_version, created_by, created_at) VALUES (?, ?, 'ACTIVE', ?, 'k', ?, '0.2.0', 1, 'x')");
   d.run(1, 'a', 1, new Date(NOW - 60_000).toISOString()); d.run(2, 'b', 1, new Date(NOW - 5 * 60_000).toISOString()); d.run(3, 'c', 2, new Date(NOW - 30 * 60_000).toISOString());
   d.run(4, 'd', 2, new Date(NOW - 30_000).toISOString());
   db.raw.prepare("UPDATE kiosk_devices SET locked_until = '2031-01-01T00:00:00.000Z' WHERE device_id = 4").run();
+  db.raw.prepare("INSERT INTO kiosk_devices (device_id, label, status, cinema_id, public_key, last_seen_at, agent_version, created_by, created_at) VALUES (5, 'old', 'ACTIVE', 1, 'k', ?, '0.1.0', 1, 'x')").run(new Date(NOW - 30_000).toISOString());
   const k = (await s.get('/api/ops/summary', SUPER)).body.kiosks;
-  assert.deepStrictEqual([k.online, k.stale, k.offline, k.locked, k.inactive], [1, 1, 1, 1, 0]);
+  assert.deepStrictEqual([k.online, k.stale, k.offline, k.locked, k.inactive, k.unknown], [1, 1, 1, 1, 0, 1], 'the 0.1.0 agent is Unknown even though it was heard 30 s ago');
   assert.ok(k.devices.every((x) => !('public_key' in x) && !('publicKey' in x)));
 });
 

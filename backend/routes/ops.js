@@ -60,7 +60,7 @@ module.exports = function createOpsRouter({ health, ops, now = () => Date.now(),
     const rows = await db.prepare('SELECT d.device_id, d.label, d.status, d.cinema_id, c.name AS cinema, d.last_seen_at, d.locked_until, d.agent_version FROM kiosk_devices d LEFT JOIN cinemas c ON c.cinema_id = d.cinema_id ORDER BY d.device_id').all();
     const devices = rows.map((d) => ({ id: Number(d.device_id), label: d.label, cinemaId: d.cinema_id === null ? null : Number(d.cinema_id), cinema: d.cinema || null, state: kioskState(d, t), lastContactAgeSeconds: lastContactSeconds(d, t), agentVersion: d.agent_version || null }));
     const by = (s) => devices.filter((d) => d.state === s).length;
-    return { online: by('ONLINE'), stale: by('STALE'), offline: by('OFFLINE'), locked: by('LOCKED'), inactive: by('INACTIVE'), devices };
+    return { online: by('ONLINE'), stale: by('STALE'), offline: by('OFFLINE'), unknown: by('UNKNOWN'), locked: by('LOCKED'), inactive: by('INACTIVE'), devices };
   }
 
   async function dbParts() {
