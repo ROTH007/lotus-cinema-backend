@@ -25,6 +25,19 @@ const run = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
   p.on('error', reject); p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${path.basename(cmd)} exited ${code}: ${err.trim().split('\n').slice(-3).join(' | ')}`))));
 });
 
+// the setval(...) lines pg_dump stored: { sequence: last_value | null (never called) }
+function dumpedSequenceValues(dumpFile, bin) {
+  return new Promise((resolve, reject) => {
+    const out = {}; let buf = '', err = '';
+    const p = spawn(exe(bin, 'pg_restore'), ['--data-only', '--file', '-', dumpFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const eat = (line) => { const m = /^SELECT pg_catalog\.setval\('(?:public\.)?"?([^'"]+)"?', (\d+), (true|false)\);/.exec(line); if (m) out[m[1]] = m[3] === 'true' ? Number(m[2]) : null; };
+    p.stdout.on('data', (d) => { buf += d; const lines = buf.split('\n'); buf = lines.pop(); lines.forEach(eat); });
+    p.stderr.on('data', (d) => { err += d; });
+    p.on('error', reject);
+    p.on('close', (code) => { eat(buf); code === 0 ? resolve(out) : reject(new Error('pg_restore --data-only failed: ' + err.slice(-200))); });
+  });
+}
+
 (async () => {
   const name = arg('name'), expect = arg('expect-endpoint'), envFile = arg('env-file'), urlVar = arg('url-var') || 'DATABASE_URL', out = arg('out'), recipient = arg('recipient'), gnupghome = arg('gnupghome');
   if (!name || !/^[a-z0-9-]+$/.test(name)) fail('--name (letters, digits, dashes) is required');
@@ -52,7 +65,7 @@ const run = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
   const t0 = Date.now(); const lap = {};
   const mark = (k, t) => { lap[k] = Math.round((Date.now() - t) / 100) / 10; };
 
-  const client = new Client({ host: directHost(parts.host), port: Number(parts.port), user: parts.user, password: parts.password, database: parts.database, ssl: { rejectUnauthorized: false }, application_name: 'lotus-backup' });
+  const client = new Client({ host: directHost(parts.host), port: Number(parts.port), user: parts.user, password: parts.password, database: parts.database, ssl: parts.sslmode === 'disable' ? false : { rejectUnauthorized: false }, application_name: 'lotus-backup' });
   await client.connect();
   try {
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
@@ -66,6 +79,16 @@ const run = (cmd, args, opts = {}) => new Promise((resolve, reject) => {
 
     t = Date.now();
     const fp = await fingerprint(async (sql) => (await client.query(sql)).rows);
+    // SEQUENCES are not transactional: a concurrent sale moves them at once, whatever the snapshot. The value inside the dump is the one a
+    // restore will set, so the fingerprint must carry THAT value (read back from the dump), not the one the catalog shows a moment later.
+    // The dumped value is read after the snapshot was taken, so it is never behind the ids the snapshot holds: ids are never reused.
+    const dumped = await dumpedSequenceValues(path.join(work, 'lotus.dump'), bin);
+    fp.sequencesLiveAtFingerprintTime = {};
+    for (const [n, v] of Object.entries(dumped)) {
+      if (!fp.sequences[n]) continue;
+      if (fp.sequences[n].lastValue !== v) fp.sequencesLiveAtFingerprintTime[n] = fp.sequences[n].lastValue;
+      fp.sequences[n].lastValue = v;
+    }
     fs.writeFileSync(path.join(work, 'fingerprint.json'), JSON.stringify(fp, null, 1));
     mark('fingerprint', t);
     await client.query('COMMIT');

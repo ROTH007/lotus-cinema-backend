@@ -1,4 +1,4 @@
-// Agent tests: real HTTP on 127.0.0.1:4002, fake backend in memory. No database, no network.
+// Agent tests: real HTTP on 127.0.0.1 on a FREE port chosen per test (never 4002, which a running kiosk agent may hold), fake backend in memory. No database, no network.
 const test = require('node:test');
 const assert = require('node:assert');
 const crypto = require('crypto');
@@ -33,12 +33,16 @@ function fakeBackend() {
   return { calls, fetchImpl };
 }
 
+// a free port: listen on 0, read it, close. The agent's Host allow-list is built from the same number.
+const freePort = () => new Promise((resolve) => { const s = http.createServer().listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => resolve(p)); }); });
+
 async function withAgent(fn) {
   const backend = fakeBackend();
-  const server = createAgent({ config: { backendUrl: 'http://backend.invalid', deviceId: 7, counter: 0 }, privateKey, fetchImpl: backend.fetchImpl });
-  await new Promise((r) => server.listen(4002, '127.0.0.1', r));
+  const port = await freePort();
+  const server = createAgent({ config: { backendUrl: 'http://backend.invalid', deviceId: 7, counter: 0 }, privateKey, fetchImpl: backend.fetchImpl, port });
+  await new Promise((r) => server.listen(port, '127.0.0.1', r));
   const post = async (route, body, origin = ORIGIN, staff) => {
-    const res = await fetch(`http://127.0.0.1:4002${route}`, {
+    const res = await fetch(`http://127.0.0.1:${port}${route}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Origin: origin, Connection: 'close', ...(staff ? { Authorization: staff } : {}) },
       body: JSON.stringify(body),
@@ -46,7 +50,7 @@ async function withAgent(fn) {
     return { status: res.status, data: await res.json() };
   };
   try {
-    await fn(post, backend);
+    await fn(post, backend, port);
   } finally {
     server.closeAllConnections();
     await new Promise((r) => server.close(r));
@@ -84,9 +88,9 @@ test('a foreign web origin is refused', () =>
   }));
 
 test('a foreign Host header is refused', () =>
-  withAgent(async () => {
+  withAgent(async (_post, _backend, port) => {
     const status = await new Promise((resolve) => {
-      http.get({ host: '127.0.0.1', port: 4002, path: '/agent/v1/status', headers: { host: 'evil.example', origin: ORIGIN } }, (res) => {
+      http.get({ host: '127.0.0.1', port, path: '/agent/v1/status', headers: { host: 'evil.example', origin: ORIGIN } }, (res) => {
         res.resume();
         resolve(res.statusCode);
       });
@@ -95,12 +99,12 @@ test('a foreign Host header is refused', () =>
   }));
 
 test('the staff unlock is passed to the backend with each call, and the preflight allows it', () =>
-  withAgent(async (post, backend) => {
+  withAgent(async (post, backend, port) => {
     const scan = await post('/agent/v1/scan', { token: 't' }, ORIGIN, 'Bearer unlock-1');
     await post('/agent/v1/print', { verifyId: scan.data.verifyId }, ORIGIN, 'Bearer unlock-2');
     await post('/agent/v1/scan', { token: 't' });
     assert.deepStrictEqual(backend.calls.map((c) => c.staff), ['Bearer unlock-1', 'Bearer unlock-2', undefined]);
-    const pre = await fetch('http://127.0.0.1:4002/agent/v1/scan', { method: 'OPTIONS', headers: { Origin: ORIGIN, Connection: 'close' } });
+    const pre = await fetch(`http://127.0.0.1:${port}/agent/v1/scan`, { method: 'OPTIONS', headers: { Origin: ORIGIN, Connection: 'close' } });
     assert.match(pre.headers.get('access-control-allow-headers'), /Authorization/);
   }));
 

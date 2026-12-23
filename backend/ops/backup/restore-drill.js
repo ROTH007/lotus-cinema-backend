@@ -75,6 +75,8 @@ const timed = async (k, fn) => { const t = Date.now(); try { return await fn(); 
       if (problems.length) throw new Error('manifest problems');
     });
     const fp = JSON.parse(fs.readFileSync(path.join(extract, 'fingerprint.json'), 'utf8'));
+    const adv = Object.keys(fp.sequencesLiveAtFingerprintTime || {}).length;
+    if (adv) console.log(`     note: ${adv} sequence(s) advanced between the dump and the fingerprint (concurrent activity); the value stored in the dump is the one compared`);
 
     /* ---- 4: the temporary cluster (local, SSL, random port, deleted at the end) ---- */
     fs.writeFileSync(path.join(work, 'pw'), superPw);
@@ -128,7 +130,7 @@ const timed = async (k, fn) => { const t = Date.now(); try { return await fn(); 
       for (const s of own) { const m = (await q(`SELECT coalesce(max(${'"' + s.col + '"'}), 0)::bigint m FROM ${s.tbl}`))[0].m; if (s.lv === null ? Number(m) > 0 : Number(m) > Number(s.lv)) behind.push({ sequence: s.sq, maxId: m, last: s.lv }); }
       check('sequences', `no technical id generator (SEQUENCE) is behind the ids already used, in all ${own.length}`, behind.length === 0, behind);
       const sc = fp.sequences.pos_sales_sale_id_seq;
-      if (sc) { const nx = (await q("SELECT nextval('pos_sales_sale_id_seq') n"))[0].n; check('sequences', `the next sale_id continues from the source value (${sc.lastValue}), never reuses an issued id`, Number(nx) === sc.lastValue + sc.increment, { next: nx, source: sc.lastValue }); }
+      if (sc && sc.lastValue !== null) { const nx = (await q("SELECT nextval('pos_sales_sale_id_seq') n"))[0].n; check('sequences', `the next sale_id continues from the source value (${sc.lastValue}), never reuses an issued id`, Number(nx) === sc.lastValue + sc.increment, { next: nx, source: sc.lastValue }); }
       const rc = fp.business.receipts || [];
       check('business counters', `receipt numbers: ${rc.length} cinema-days, no gaps or duplicates, and each pos_receipt_counters row equals its highest receipt (these are business counters stored as rows, NOT sequences)`, rc.every((x) => x.ok) && fp.business.receiptCountersWithoutSales === 0, rc.filter((x) => !x.ok));
       const vc = fp.business.voidReceipts || [];
@@ -139,7 +141,7 @@ const timed = async (k, fn) => { const t = Date.now(); try { return await fn(); 
       if (vd) check('financial', `voids: refund = sale total, voided sale has a void, void has a completed request (${vd.count} voids)`, vd.refundOrStatusMismatch === 0 && vd.voidWithoutCompletedRequest === 0 && vd.voidedSaleWithoutVoid === 0, vd);
       // the rules in the database must REFUSE; each attempt is rolled back whatever happens
       const refuses = async (label, sql, re) => { await db.query('BEGIN'); let msg = null; try { await db.query(sql); } catch (e) { msg = e.message; } await db.query('ROLLBACK'); check('security rules', label, msg !== null && re.test(msg), msg === null ? 'the statement was ACCEPTED' : msg); };
-      const one = async (t) => (await q(`SELECT count(*)::int n FROM ${t}`))[0].n;
+      const one = async (t) => (fp.tables[t] ? (await q(`SELECT count(*)::int n FROM ${t}`))[0].n : 0);
       if (await one('pos_sales')) {
         await refuses('a sale cannot be changed', 'UPDATE pos_sales SET total_cents = total_cents + 1 WHERE sale_id = (SELECT min(sale_id) FROM pos_sales)', /append-only/);
         await refuses('a sale cannot be deleted', 'DELETE FROM pos_sales WHERE sale_id = (SELECT min(sale_id) FROM pos_sales)', /append-only/);
