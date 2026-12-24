@@ -33,6 +33,7 @@ const { auditUser } = require('../utils/audit');
 const { shopDay } = require('../utils/shopTime');
 const { branchesByCinema } = require('../utils/showtimeBranch');
 const { isMissingTable, isUniqueViolation } = require('../utils/dbErrors');
+const cardHook = require('../hr/cardHook'); // HR-4a: ID cards (no effect until the cards table exists; the database revokes the card itself when employment ends)
 const attendanceHook = require('../hr/attendanceHook'); // HR-3: attendance (no effect until the attendance table exists)
 const shiftHook = require('../hr/shiftHook'); // HR-2: future shifts when a person is transferred or leaves (no effect until the shifts table exists)
 
@@ -326,6 +327,7 @@ router.post('/employees/:id/end', ...writes, wrap(async (req, res) => {
   const account = emp.user_id == null ? null : await db.prepare('SELECT status FROM users WHERE user_id = ?').get(emp.user_id);
   const shiftsOn = await shiftHook.shiftsAvailable(db);
   const attOn = shiftsOn && await attendanceHook.attendanceAvailable(db);
+  const cardsOn = await cardHook.cardsAvailable(db);
   let cancelledShifts = 0;
   await db.transaction(async () => {
     if (attOn) { // HR-3: someone who is clocked in is checked out first (a correction if they left unrecorded); the person is locked, then looked at
@@ -335,7 +337,9 @@ router.post('/employees/:id/end', ...writes, wrap(async (req, res) => {
     }
     cancelledShifts = await futureShifts(db, req, id, { available: shiftsOn, fromDay: addDays(b.endDate, 1), reason: 'Employment ended', attendance: attOn });
     if (cur) await db.prepare('UPDATE employee_assignments SET end_date = ?, closed_by = ?, closed_at = ? WHERE assignment_id = ?').run(b.endDate, req.user.id, nowIso(), cur.assignment_id);
+    const heldCard = cardsOn ? await cardHook.issuedCard(db, id) : null; // HR-4a: the trigger revokes it in the statement below; this only writes the audit row (never the token)
     await db.prepare("UPDATE employees SET status = 'ENDED', end_date = ?, updated_by = ?, updated_at = ? WHERE employee_id = ?").run(b.endDate, req.user.id, nowIso(), id);
+    if (heldCard) await auditUser(db, req.user.id, 'HR_CARD_REVOKED', 'employee', id, { cardId: Number(heldCard.card_id), kind: 'EMPLOYMENT_ENDED' }, 'WARN', req.ip);
     await auditUser(db, req.user.id, 'HR_EMPLOYEE_ENDED', 'employee', id, { endDate: b.endDate, reason, accountStillActive: !!(account && account.status === 'ACTIVE'), ...(cancelledShifts ? { cancelledShifts } : {}) }, 'WARN', req.ip);
   })();
   res.json({ ok: true, accountStillActive: !!(account && account.status === 'ACTIVE'), cancelledShifts });
