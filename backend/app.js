@@ -67,6 +67,7 @@ function createApp() {
   };
   app.use('/api/dashboard', require('./routes/live')({ systemWarnings, liveParts: opsRouter.liveParts })); // Live dashboard: read-only, derived
   app.use('/api/notifications', require('./routes/notifications')({ systemWarnings })); // in-app bell: derived, nothing stored
+  app.use('/api/hr', require('./routes/hr')); // HR-1: employee profiles and branch assignments (HR, SUPERADMIN; managers read their own cinema's roster)
   app.use('/api/telegram', require('./routes/telegram')()); // SUPERADMIN: status, test message, today's POS report; send-only to one private chat
 
   // Serve the built React app if present (after `npm run build` in ../frontend)

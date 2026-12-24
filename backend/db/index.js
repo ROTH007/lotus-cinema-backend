@@ -110,6 +110,9 @@ async function initDb() {
       await h.exec('DROP TABLE IF EXISTS pos_void_counters; DROP TABLE IF EXISTS pos_voids; DROP TABLE pos_void_requests;');
     }
     await h.exec(voids.tables('INTEGER PRIMARY KEY AUTOINCREMENT', true) + voids.SQLITE_TRIGGERS);
+    // Phase 4 HR-1 (employees, branch assignments): SQLite demo only. Postgres uses sql/hr_phase1.postgres.sql, run by hand.
+    const hr = require('../hr/schema');
+    await h.exec(hr.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + hr.SQLITE_TRIGGERS);
   }
   return h;
 }

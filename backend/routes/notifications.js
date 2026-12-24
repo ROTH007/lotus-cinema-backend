@@ -4,7 +4,7 @@
 //
 // Who gets what (role, cinema and status are read from the users table on every request by `auth`; a cached answer is keyed by
 // user + role + cinema, so a demotion or a move to another branch can never be served the old answer):
-//   SUPERADMIN  closure requests waiting; void requests waiting (any cinema, never their own); system warnings
+//   SUPERADMIN  closure requests waiting; void requests waiting (any cinema, never their own); system warnings; an ended employee whose account is still active
 //   MANAGER     void requests waiting in their own cinema (a head manager: all), never their own; the decision on their closure requests
 //   POS_STAFF   an approved refund they now hold to hand over (the requester, or whoever it was reassigned to);
 //               their own request rejected, revoked, expired or withdrawn; "handed to another cashier"
@@ -102,6 +102,11 @@ module.exports = function createNotificationsRouter({ systemWarnings = async () 
         const id = Number(r.request_id);
         items.push({ key: `closure-pending:${id}`, type: 'CLOSURE_REQUEST_PENDING', kind: 'action', severity: 'warn', at: iso(r.created_at), params: { requestId: id, branch: r.branch_name, action: r.action }, section: 'CLOSURES' });
       }
+      // HR: employment ended but the sign-in account is still ACTIVE (deactivate it in Manager Access). Derived; clears itself. No HR tables yet = skipped.
+      try {
+        const ended = await db.prepare(`SELECT e.employee_id, e.end_date FROM employees e JOIN users u ON u.user_id = e.user_id WHERE e.status = 'ENDED' AND u.status = 'ACTIVE' ORDER BY e.employee_id DESC LIMIT ${PER_SOURCE}`).all();
+        for (const r of take(ended)) items.push({ key: `hr-account-open:${Number(r.employee_id)}`, type: 'HR_ACCOUNT_STILL_ACTIVE', kind: 'action', severity: 'warn', at: iso(`${r.end_date}T00:00:00Z`), params: { employeeId: Number(r.employee_id), employeeNo: `LC-${String(r.employee_id).padStart(4, '0')}` }, section: 'ACCESS' });
+      } catch (e) { if (!isMissingTable(e) && !isMissingColumn(e)) throw e; }
       for (const w of await systemWarnings()) items.push({ key: w.key, type: `SYSTEM_${w.code}`, kind: w.severity === 'info' ? 'info' : 'action', severity: w.severity, at: new Date(t).toISOString(), params: w.params, section: 'SYSTEM_STATUS' });
     }
 

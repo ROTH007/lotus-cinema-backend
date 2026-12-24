@@ -23,7 +23,7 @@ const { isOn } = require('./account');
 const REASON_MIN = 10;
 const REASON_MAX = 500;
 const TEMP_PASSWORD_HOURS = 72;
-const STAFF_ROLES = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.SUPERADMIN];
+const STAFF_ROLES = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.HR, ROLES.SUPERADMIN];
 
 // An error that carries the HTTP answer. Thrown inside the transaction so everything rolls back.
 class LifecycleError extends Error {

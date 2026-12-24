@@ -1,9 +1,9 @@
 // Who a branch manager is limited to (users.cinema_id), and staff accounts. SUPERADMIN only: this is governance.
 //   GET    /api/users/managers         the MANAGER accounts and the cinema each is limited to (null = head manager)
 //   PUT    /api/users/:id/cinema       { cinemaId: <existing cinema id> | null }  limit a MANAGER to a cinema, or clear it
-//   GET    /api/users/staff            MANAGER, TICKET_STAFF, POS_STAFF and SUPERADMIN accounts
-//   POST   /api/users                  create a MANAGER, TICKET_STAFF or POS_STAFF account (never a SUPERADMIN)
-//   PUT    /api/users/:id/role         { role, cinemaId? } move a non-SUPERADMIN account to MANAGER, TICKET_STAFF, POS_STAFF or CUSTOMER
+//   GET    /api/users/staff            MANAGER, TICKET_STAFF, POS_STAFF, HR and SUPERADMIN accounts
+//   POST   /api/users                  create a MANAGER, TICKET_STAFF, POS_STAFF or HR account (never a SUPERADMIN)
+//   PUT    /api/users/:id/role         { role, cinemaId? } move a non-SUPERADMIN account to MANAGER, TICKET_STAFF, POS_STAFF, HR or CUSTOMER
 //                                      (POS_STAFF needs a cinemaId; every other role but MANAGER ends with none)
 //
 // The role is read from the database on every request (requireRoleFromDb). A SUPERADMIN cannot create or grant
@@ -22,8 +22,8 @@ const { TEMP_PASSWORD_HOURS } = require('../accounts/lifecycle');
 const router = asyncRouter(express.Router());
 const NOT_SET_UP = { error: 'Branch managers are not set up on this database yet. Run the users cinema SQL first.' };
 const gate = [auth, requireRoleFromDb(ROLES.SUPERADMIN)];
-const CREATABLE = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF];
-const ASSIGNABLE = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.CUSTOMER];
+const CREATABLE = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.HR];
+const ASSIGNABLE = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.HR, ROLES.CUSTOMER];
 
 // The till is not built for Oracle (see server.js): do not make accounts for it there.
 const tillBlocked = (role) => role === ROLES.POS_STAFF && require('../db').USE_ORACLE === true;
@@ -70,8 +70,8 @@ router.get('/staff', ...gate, async (req, res) => {
     const rows = await getDb()
       .prepare(`SELECT user_id, username, email, role, full_name, cinema_id, status, status_reason, status_changed_at, must_change_password, password_expires_at,
           (SELECT MAX(a.created_at) FROM audit_log a WHERE a.entity = 'user' AND a.entity_id = users.user_id AND a.action = 'LOGIN_OK') AS last_sign_in
-        FROM users WHERE role IN (?,?,?,?) ORDER BY user_id`)
-      .all(ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.SUPERADMIN);
+        FROM users WHERE role IN (?,?,?,?,?) ORDER BY user_id`)
+      .all(ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF, ROLES.HR, ROLES.SUPERADMIN);
     res.json({ users: rows.map((r) => ({ ...toUser(r), status: r.status, statusReason: r.status_reason || null, statusChangedAt: r.status_changed_at || null, mustChangePassword: r.must_change_password === 1 || r.must_change_password === true, passwordExpiresAt: r.password_expires_at || null, lastSignInAt: r.last_sign_in || null })) });
   } catch (e) {
     if (isMissingColumn(e)) return res.status(503).json(NOT_SET_UP);
@@ -112,7 +112,7 @@ router.post('/', ...gate, async (req, res) => {
   if (typeof username !== 'string' || typeof email !== 'string') return res.status(400).json({ error: 'Username and email must be text' });
   const weak = checkNewPassword(password, [username, email]);
   if (weak) return res.status(400).json(weak);
-  if (!CREATABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER, TICKET_STAFF or POS_STAFF' });
+  if (!CREATABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER, TICKET_STAFF, POS_STAFF or HR' });
   if (tillBlocked(role)) return res.status(400).json(TILL_BLOCKED);
 
   const db = getDb();
@@ -139,7 +139,7 @@ router.put('/:id/role', ...gate, async (req, res) => {
   const userId = Number(req.params.id);
   if (!Number.isInteger(userId) || userId <= 0) return res.status(400).json({ error: 'Invalid user id' });
   const { role, cinemaId } = req.body || {};
-  if (!ASSIGNABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER, TICKET_STAFF, POS_STAFF or CUSTOMER' });
+  if (!ASSIGNABLE.includes(role)) return res.status(400).json({ error: 'role must be MANAGER, TICKET_STAFF, POS_STAFF, HR or CUSTOMER' });
   if (tillBlocked(role)) return res.status(400).json(TILL_BLOCKED);
   if (userId === req.user.id) return res.status(400).json({ error: 'You cannot change your own role.' });
 
