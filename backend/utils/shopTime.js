@@ -9,4 +9,7 @@ const shopDay = (d = new Date()) => new Date(d.getTime() + OFFSET_HOURS * 3600 *
 // The instant (UTC ISO) at which that Phnom Penh day ends, i.e. the next local midnight.
 const endOfShopDay = (d = new Date()) => new Date(Date.parse(`${shopDay(d)}T00:00:00.000Z`) - OFFSET_HOURS * 3600 * 1000 + DAY_MS).toISOString();
 
-module.exports = { shopDay, endOfShopDay };
+// 'YYYY-MM-DDTHH:MM' Phnom Penh wall clock of this instant: the same text form shifts store, so "has it ended" is a text comparison.
+const shopNow = (d = new Date()) => new Date(d.getTime() + OFFSET_HOURS * 3600 * 1000).toISOString().slice(0, 16);
+
+module.exports = { shopDay, endOfShopDay, shopNow };

@@ -33,6 +33,7 @@ const { auditUser } = require('../utils/audit');
 const { shopDay } = require('../utils/shopTime');
 const { branchesByCinema } = require('../utils/showtimeBranch');
 const { isMissingTable, isUniqueViolation } = require('../utils/dbErrors');
+const shiftHook = require('../hr/shiftHook'); // HR-2: future shifts when a person is transferred or leaves (no effect until the shifts table exists)
 
 const DEPARTMENTS = ['FRONT_OF_HOUSE', 'CONCESSIONS', 'PROJECTION', 'CLEANING', 'SECURITY', 'MANAGEMENT', 'HEAD_OFFICE'];
 const TYPES = ['FULL_TIME', 'PART_TIME', 'CONTRACT'];
@@ -41,9 +42,9 @@ const LINKABLE_BY_HR = [ROLES.MANAGER, ROLES.TICKET_STAFF, ROLES.POS_STAFF];
 const PAGE = 25;
 
 class HrError extends Error {
-  constructor(status, code, error) { super(code); this.status = status; this.body = { error, code }; }
+  constructor(status, code, error, extra) { super(code); this.status = status; this.body = { error, code, ...(extra || {}) }; }
 }
-const fail = (status, code, error) => { throw new HrError(status, code, error); };
+const fail = (status, code, error, extra) => { throw new HrError(status, code, error, extra); };
 function answer(res, e) {
   if (e instanceof HrError) return res.status(e.status).json(e.body);
   if (isMissingTable(e)) return res.status(503).json({ error: 'HR is not set up on this database yet. Run the HR SQL first.', code: 'HR_NOT_SET_UP' });
@@ -211,6 +212,18 @@ const currentAssignment = (db, employeeId) => db.prepare('SELECT assignment_id, 
 const notOwnRecord = (req, emp) => { if (req.userRole === ROLES.HR && emp.user_id != null && Number(emp.user_id) === req.user.id) fail(409, 'SELF_RECORD', 'You cannot change the employee record linked to your own account. Ask a Superadmin.'); };
 const notEnded = (emp) => { if (emp.status === 'ENDED') fail(409, 'ALREADY_ENDED', 'This employment has ended. An ended employment is final; a rehire is a new record.'); };
 
+// HR-2: shifts that would be left behind. Run INSIDE the transaction, after the person is locked. Nothing is cancelled unless the caller said so
+// explicitly (cancelFutureShifts: true); otherwise the answer is 409 HAS_FUTURE_SHIFTS with the count, and the whole change is rolled back.
+async function futureShifts(db, req, employeeId, { available, cinemaId, fromDay, reason }) {
+  if (!available) return 0;
+  await shiftHook.lockEmployee(db, employeeId);
+  const rows = await shiftHook.pendingShifts(db, { employeeId, cinemaId, fromDay });
+  if (!rows.length) return 0;
+  if (!req.body || req.body.cancelFutureShifts !== true)
+    fail(409, 'HAS_FUTURE_SHIFTS', 'This person still has planned shifts that this change would leave behind. Confirm to cancel them.', { count: rows.length, shifts: rows.slice(0, 10).map(shiftHook.brief) });
+  return shiftHook.cancelShifts(db, rows, { actorId: req.user.id, reason, ip: req.ip, employeeId });
+}
+
 async function checkCinema(db, raw) {
   if (raw === null) return null; // head office
   const id = toId(raw);
@@ -310,12 +323,15 @@ router.post('/employees/:id/end', ...writes, wrap(async (req, res) => {
   if (b.endDate > today()) fail(400, 'BAD_INPUT', 'The end date cannot be in the future.');
   if (b.endDate < emp.hire_date || (cur && b.endDate < cur.start_date)) fail(400, 'BAD_INPUT', 'The end date cannot be before the hire date or the current assignment start.');
   const account = emp.user_id == null ? null : await db.prepare('SELECT status FROM users WHERE user_id = ?').get(emp.user_id);
+  const shiftsOn = await shiftHook.shiftsAvailable(db);
+  let cancelledShifts = 0;
   await db.transaction(async () => {
+    cancelledShifts = await futureShifts(db, req, id, { available: shiftsOn, fromDay: addDays(b.endDate, 1), reason: 'Employment ended' });
     if (cur) await db.prepare('UPDATE employee_assignments SET end_date = ?, closed_by = ?, closed_at = ? WHERE assignment_id = ?').run(b.endDate, req.user.id, nowIso(), cur.assignment_id);
     await db.prepare("UPDATE employees SET status = 'ENDED', end_date = ?, updated_by = ?, updated_at = ? WHERE employee_id = ?").run(b.endDate, req.user.id, nowIso(), id);
-    await auditUser(db, req.user.id, 'HR_EMPLOYEE_ENDED', 'employee', id, { endDate: b.endDate, reason, accountStillActive: !!(account && account.status === 'ACTIVE') }, 'WARN', req.ip);
+    await auditUser(db, req.user.id, 'HR_EMPLOYEE_ENDED', 'employee', id, { endDate: b.endDate, reason, accountStillActive: !!(account && account.status === 'ACTIVE'), ...(cancelledShifts ? { cancelledShifts } : {}) }, 'WARN', req.ip);
   })();
-  res.json({ ok: true, accountStillActive: !!(account && account.status === 'ACTIVE') });
+  res.json({ ok: true, accountStillActive: !!(account && account.status === 'ACTIVE'), cancelledShifts });
 }));
 
 router.post('/employees/:id/assignments', ...writes, wrap(async (req, res) => {
@@ -333,13 +349,16 @@ router.post('/employees/:id/assignments', ...writes, wrap(async (req, res) => {
   if (effective <= cur.start_date) fail(409, 'SAME_DAY_TRANSFER', effective === cur.start_date
     ? 'The current assignment started that day. To fix a wrong branch, use "Correct current assignment".' : 'The effective date must be after the current assignment started.');
   if ((cur.cinema_id == null ? null : Number(cur.cinema_id)) === cinemaId) fail(400, 'SAME_BRANCH', 'The employee is already assigned there.');
+  const shiftsOn = await shiftHook.shiftsAvailable(db);
+  let cancelledShifts = 0;
   const newId = await db.transaction(async () => {
+    cancelledShifts = await futureShifts(db, req, id, { available: shiftsOn, cinemaId: cur.cinema_id == null ? null : Number(cur.cinema_id), fromDay: effective, reason: 'Employee transferred' });
     await db.prepare('UPDATE employee_assignments SET end_date = ?, closed_by = ?, closed_at = ? WHERE assignment_id = ?').run(addDays(effective, -1), req.user.id, nowIso(), cur.assignment_id);
     const info = await db.prepare('INSERT INTO employee_assignments (employee_id, cinema_id, start_date, reason, created_by, created_at) VALUES (?,?,?,?,?,?)').run(id, cinemaId, effective, reason, req.user.id, nowIso());
-    await auditUser(db, req.user.id, 'HR_TRANSFERRED', 'employee', id, { fromCinemaId: cur.cinema_id == null ? null : Number(cur.cinema_id), toCinemaId: cinemaId, effectiveDate: effective, reason }, 'INFO', req.ip);
+    await auditUser(db, req.user.id, 'HR_TRANSFERRED', 'employee', id, { fromCinemaId: cur.cinema_id == null ? null : Number(cur.cinema_id), toCinemaId: cinemaId, effectiveDate: effective, reason, ...(cancelledShifts ? { cancelledShifts } : {}) }, 'INFO', req.ip);
     return Number(info.lastInsertRowid);
   })();
-  res.status(201).json({ ok: true, assignmentId: newId });
+  res.status(201).json({ ok: true, assignmentId: newId, cancelledShifts });
 }));
 
 // Same-day correction: the CURRENT assignment was entered with the wrong branch. The wrong row is voided (kept, marked, with who and why),
@@ -356,14 +375,17 @@ router.post('/employees/:id/assignments/correct', ...writes, wrap(async (req, re
   if ((cur.cinema_id == null ? null : Number(cur.cinema_id)) === cinemaId) fail(400, 'SAME_BRANCH', 'That is the branch already recorded.');
   const enteredDay = shopDay(new Date(Date.parse(/[zZ]|[+-]\d\d:?\d\d$/.test(cur.created_at) ? cur.created_at : `${String(cur.created_at).replace(' ', 'T')}Z`)));
   if (req.userRole !== ROLES.SUPERADMIN && enteredDay !== today()) fail(409, 'CORRECTION_WINDOW', 'An HR officer can correct an assignment only on the day it was entered. Use a transfer, or ask a Superadmin.');
+  const shiftsOn = await shiftHook.shiftsAvailable(db);
+  let cancelledShifts = 0;
   const newId = await db.transaction(async () => {
+    cancelledShifts = await futureShifts(db, req, id, { available: shiftsOn, cinemaId: cur.cinema_id == null ? null : Number(cur.cinema_id), fromDay: cur.start_date, reason: 'Assignment corrected' });
     await db.prepare('UPDATE employee_assignments SET voided_by = ?, voided_at = ?, void_reason = ? WHERE assignment_id = ?').run(req.user.id, nowIso(), reason, cur.assignment_id);
     const info = await db.prepare('INSERT INTO employee_assignments (employee_id, cinema_id, start_date, reason, created_by, created_at, corrects_assignment_id) VALUES (?,?,?,?,?,?,?)')
       .run(id, cinemaId, cur.start_date, `Correction: ${reason}`.slice(0, 300), req.user.id, nowIso(), cur.assignment_id);
-    await auditUser(db, req.user.id, 'HR_ASSIGNMENT_CORRECTED', 'employee', id, { voidedAssignmentId: Number(cur.assignment_id), fromCinemaId: cur.cinema_id == null ? null : Number(cur.cinema_id), toCinemaId: cinemaId, startDate: cur.start_date, reason }, 'WARN', req.ip);
+    await auditUser(db, req.user.id, 'HR_ASSIGNMENT_CORRECTED', 'employee', id, { voidedAssignmentId: Number(cur.assignment_id), fromCinemaId: cur.cinema_id == null ? null : Number(cur.cinema_id), toCinemaId: cinemaId, startDate: cur.start_date, reason, ...(cancelledShifts ? { cancelledShifts } : {}) }, 'WARN', req.ip);
     return Number(info.lastInsertRowid);
   })();
-  res.status(201).json({ ok: true, assignmentId: newId });
+  res.status(201).json({ ok: true, assignmentId: newId, cancelledShifts });
 }));
 
 router.get('/employees/:id/assignments', ...hrReads, wrap(async (req, res) => {
@@ -424,5 +446,7 @@ router.get('/employees/:id/history', ...hrReads, wrap(async (req, res) => {
 }));
 
 module.exports = router;
+module.exports.readLimit = readLimit; // shared with routes/hrShifts.js: one counter per user for all HR reads, one for all HR writes
+module.exports.writeLimit = writeLimit;
 module.exports.ATTENTION_SQL = ATTENTION_SQL;
 module.exports.warningsOf = warningsOf;

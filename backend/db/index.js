@@ -113,6 +113,9 @@ async function initDb() {
     // Phase 4 HR-1 (employees, branch assignments): SQLite demo only. Postgres uses sql/hr_phase1.postgres.sql, run by hand.
     const hr = require('../hr/schema');
     await h.exec(hr.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + hr.SQLITE_TRIGGERS);
+    // Phase 4 HR-2 (shifts and days off): after the HR-1 tables. Postgres uses sql/hr_phase2.postgres.sql, run by hand.
+    const shifts = require('../hr/shiftSchema');
+    await h.exec(shifts.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + shifts.SQLITE_TRIGGERS);
   }
   return h;
 }
