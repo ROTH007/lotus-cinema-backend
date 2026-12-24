@@ -23,6 +23,7 @@ const { isUniqueViolation, isMissingTable } = require('../utils/dbErrors');
 const { rateLimit } = require('../utils/rateLimit');
 const { auditUser, auditSystem } = require('../utils/audit');
 const { shopDay, endOfShopDay } = require('../utils/shopTime');
+const telegram = require('../utils/telegram');
 const { bad, gate, checkCinemaQuery } = require('../pos/access');
 const { NAME, REQUEST_SQL, requestView, VOID_SQL, voidSlip } = require('../pos/voidData');
 
@@ -119,6 +120,12 @@ router.post('/sales/:id/void-requests', ...gate(ROLES.POS_STAFF), voidLimit, asy
     throw e;
   }
   res.status(201).json({ request: await requestById(db, requestId) });
+  // Telegram (admin chat), after the answer; best effort, same key as the in-app notification, never able to fail this request
+  if (telegram.status().configured) telegram.after(async () => {
+    const c = await db.prepare('SELECT name FROM cinemas WHERE cinema_id = ?').get(cinemaId);
+    const m = telegram.text.voidPending({ requestId, branch: c && c.name });
+    await telegram.alert(m.key, m.text);
+  });
 });
 
 router.post('/void-requests/:id/cancel', ...gate(ROLES.POS_STAFF), voidLimit, async (req, res) => {

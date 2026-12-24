@@ -13,6 +13,7 @@ const { ROLES } = require('../config/roles');
 const { requireRoleFromDb } = require('../utils/roleFromDb');
 const { managerScope, inScope, OUT_OF_SCOPE } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
+const telegram = require('../utils/telegram');
 const { isMissingTable, isMissingColumn, isUniqueViolation } = require('../utils/dbErrors');
 
 const router = asyncRouter(express.Router());
@@ -68,6 +69,7 @@ router.post('/branches/:id/closure-requests', auth, managerScope, async (req, re
     return res.status(400).json({ error: `Reason must be ${REASON_MIN} to ${REASON_MAX} characters` });
 
   const db = getDb();
+  let requestId = null;
   try {
     const branch = await db.prepare('SELECT branch_id, status, cinema_id FROM branches WHERE branch_id = ?').get(branchId);
     // A branch manager may only ask for their own cinema's branch; an unknown id answers the same, so ids reveal nothing.
@@ -76,10 +78,11 @@ router.post('/branches/:id/closure-requests', auth, managerScope, async (req, re
     if (branch.status !== ACTIONS[action].from)
       return res.status(409).json({ error: 'The branch is not in the right state for this request.', code: 'BRANCH_STATE' });
 
-    await db
+    const info = await db
       .prepare(`INSERT INTO branch_closure_requests (branch_id, requested_by, action, reason, status)
                 VALUES (?, ?, ?, ?, 'PENDING')`)
       .run(branchId, req.user.id, action, reason);
+    requestId = Number(info && info.lastInsertRowid) || null;
   } catch (e) {
     if (isUniqueViolation(e))
       return res.status(409).json({ error: 'This branch already has an open request.', code: 'REQUEST_PENDING' });
@@ -87,6 +90,12 @@ router.post('/branches/:id/closure-requests', auth, managerScope, async (req, re
     throw e;
   }
   res.status(201).json({ ok: true, branchId, action, status: 'PENDING' });
+  // Telegram (admin chat), after the answer; best effort, same key as the in-app notification
+  if (requestId && telegram.status().configured) telegram.after(async () => {
+    const b = await db.prepare('SELECT name FROM branches WHERE branch_id = ?').get(branchId);
+    const m = telegram.text.closurePending({ requestId, branch: b && b.name, action });
+    await telegram.alert(m.key, m.text);
+  });
 });
 
 // GET /api/branch-closure-requests   (manager sees own; superadmin sees all)

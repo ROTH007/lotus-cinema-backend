@@ -7,6 +7,7 @@ const ops = require('./utils/ops');
 const { createHealth } = require('./utils/health');
 const { rateLimit } = require('./utils/rateLimit');
 const bakong = require('./bakong');
+const telegram = require('./utils/telegram');
 
 function createApp() {
   const app = express();
@@ -57,8 +58,16 @@ function createApp() {
   app.get('/api/health/deep', rateLimit({ max: 30, windowMs: 60_000, message: 'Too many health checks.' }), health.handler);
   const opsRouter = require('./routes/ops')({ health, ops });
   app.use('/api/ops', opsRouter); // detailed status: SUPERADMIN (and till activity for managers)
-  app.use('/api/dashboard', require('./routes/live')({ systemWarnings: opsRouter.systemWarnings, liveParts: opsRouter.liveParts })); // Live dashboard: read-only, derived
-  app.use('/api/notifications', require('./routes/notifications')({ systemWarnings: opsRouter.systemWarnings })); // in-app bell: derived, nothing stored
+  // The warnings the bell and the Live screen already use. When Telegram is set up, a warning or critical one is also sent to the admin chat
+  // (once per key, after this call has its answer, best effort): it can never slow or fail the screen that asked.
+  const systemWarnings = async () => {
+    const w = await opsRouter.systemWarnings();
+    if (telegram.status().configured) telegram.after(() => telegram.alertWarnings(w));
+    return w;
+  };
+  app.use('/api/dashboard', require('./routes/live')({ systemWarnings, liveParts: opsRouter.liveParts })); // Live dashboard: read-only, derived
+  app.use('/api/notifications', require('./routes/notifications')({ systemWarnings })); // in-app bell: derived, nothing stored
+  app.use('/api/telegram', require('./routes/telegram')()); // SUPERADMIN: status, test message, today's POS report; send-only to one private chat
 
   // Serve the built React app if present (after `npm run build` in ../frontend)
   const dist = path.join(__dirname, '..', 'frontend', 'dist');
