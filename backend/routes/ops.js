@@ -153,6 +153,9 @@ module.exports = function createOpsRouter({ health, ops, now = () => Date.now(),
     return out;
   };
 
+  // For the Live dashboard: the same cached database parts and till list the status screen uses (no extra queries, never a second cache).
+  router.liveParts = async () => ({ kiosks: (await dbParts()).kiosks, tills: (cinemaId) => ops.tillList(now(), cinemaId) });
+
   return router;
 };
 module.exports.SECURITY_ACTIONS = SECURITY_ACTIONS;
