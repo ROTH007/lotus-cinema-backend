@@ -44,8 +44,8 @@ test('HR-3 migration on Postgres: adds only the attendance table, touches nothin
     tables: (await pg.query("SELECT table_name, (SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position) FROM information_schema.columns c WHERE c.table_name = t.table_name) cols FROM information_schema.tables t WHERE table_schema = 'public' AND table_name <> 'attendance' ORDER BY 1")).rows,
     rows: (await pg.query('SELECT (SELECT count(*) FROM employees) e, (SELECT count(*) FROM employee_assignments) a, (SELECT count(*) FROM shifts) s, (SELECT count(*) FROM users) u')).rows,
     constraints: (await pg.query("SELECT conrelid::regclass::text t, conname, pg_get_constraintdef(oid) d FROM pg_constraint WHERE conrelid::regclass::text <> 'attendance' ORDER BY 1, 2")).rows,
-    functions: (await pg.query("SELECT proname, md5(prosrc) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname <> 'attendance_guard' ORDER BY 1")).rows,
-    triggers: (await pg.query("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgname <> 'attendance_guard_trg' ORDER BY 1")).rows,
+    functions: (await pg.query("SELECT proname, md5(prosrc) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname NOT LIKE 'attendance\\_%' ORDER BY 1")).rows,
+    triggers: (await pg.query("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgname NOT LIKE 'attendance\\_%' ORDER BY 1")).rows,
   });
   const before = await snapshot();
   await pg.exec(sql('hr_phase3.postgres.sql'));
@@ -95,6 +95,27 @@ test('HR-3 migration on Postgres: adds only the attendance table, touches nothin
   await fails(`UPDATE attendance SET excuse_reason = 'Other reason', version = version + 1 WHERE shift_id = ${X}`, /voided, not edited/);
   void id;
 
+  // the two floors on the existing tables: a shift with a check-in is not cancelled, a person still checked in is not ended
+  assert.deepStrictEqual((await pg.query("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'attendance\\_%' ORDER BY 1")).rows.map((r) => r.tgname), ['attendance_employee_guard_trg', 'attendance_guard_trg', 'attendance_shift_guard_trg']);
+  const cancel = (s) => `UPDATE shifts SET status = 'CANCELLED', cancelled_by = 1, cancelled_at = 'now', cancel_reason = 'Plan changed' WHERE shift_id = ${s}`;
+  await fails(cancel(A), /recorded check-in cannot be cancelled/, 'cancel a shift that has a check-in (record A is checked in and out)');
+  await fails(cancel(N), /recorded check-in cannot be cancelled/, 'cancel the finished night shift');
+  await pg.exec(cancel(X)); // an excused shift has no check-in: it can be cancelled
+  await pg.exec(`UPDATE attendance SET status = 'VOIDED', voided_by = 1, voided_at = 'now', void_reason = 'Recorded by mistake', version = version + 1 WHERE shift_id = ${A} AND status = 'ACTIVE'`);
+  await pg.exec(cancel(A)); // voided: no live check-in left
+  const e3 = await emp('Kim Sreyneang'); await asg(e3, 1);
+  const N3 = await shift(e3, '2026-12-29', '22:00', '2026-12-30', '06:00');
+  await pg.exec(ins(N3, e3, '2026-12-29T22:05', null)); // night shift running
+  await pg.exec("UPDATE employee_assignments SET end_date = '2026-12-29', closed_by = 1, closed_at = 'now' WHERE employee_id = " + e3); // transfer: close the old branch...
+  await pg.exec(`INSERT INTO employee_assignments (employee_id, cinema_id, start_date, reason, created_by, created_at) VALUES (${e3}, 2, '2026-12-30', 'Transfer', 1, 'now')`); // ...open the new one: allowed with an open record
+  await pg.exec("UPDATE employee_assignments SET end_date = '2026-12-30', closed_by = 1, closed_at = 'now' WHERE employee_id = " + e3 + ' AND end_date IS NULL');
+  const end = (e) => `UPDATE employees SET status = 'ENDED', end_date = '2026-12-30', updated_by = 1, updated_at = 'now' WHERE employee_id = ${e}`;
+  await fails(end(e3), /still checked in/, 'end the employment while clocked in');
+  await pg.exec(`UPDATE attendance SET clock_out_at = '2026-12-30T06:10', version = version + 1 WHERE shift_id = ${N3}`); // overnight check-out after the transfer
+  await pg.exec(end(e3)); // checked out: employment can end
+  await pg.exec(`UPDATE attendance SET clock_out_at = '2026-12-30T06:20', version = version + 1, corrected_by = 1, corrected_at = 'later-4', correction_reason = 'Door log says 06:20' WHERE shift_id = ${N3}`); // audited correction for an ended employee
+  assert.strictEqual((await one(`SELECT clock_out_at FROM attendance WHERE shift_id = ${N3}`)).clock_out_at, '2026-12-30T06:20');
+
   // rollback: refuses while rows exist, leaves HR-1 and HR-2 alone
   await fails(sql('hr_phase3.rollback.postgres.sql'), /Attendance records exist/);
   assert.strictEqual((await one("SELECT count(*)::int n FROM information_schema.tables WHERE table_name = 'attendance'")).n, 1, 'still there');
@@ -104,11 +125,11 @@ test('HR-3 migration on Postgres: adds only the attendance table, touches nothin
 test('HR-3 rollback on an empty table drops only the attendance objects, and the migration can be applied again', { timeout: 120000 }, async () => {
   const pg = await base();
   await pg.exec(sql('hr_phase3.postgres.sql'));
-  const rest = async () => JSON.stringify((await pg.query("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname <> 'attendance_guard' ORDER BY 1")).rows) + JSON.stringify((await pg.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name <> 'attendance' ORDER BY 1")).rows);
+  const rest = async () => JSON.stringify((await pg.query("SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND proname NOT LIKE 'attendance\\_%' ORDER BY 1")).rows) + JSON.stringify((await pg.query("SELECT tgname FROM pg_trigger WHERE NOT tgisinternal AND tgname NOT LIKE 'attendance\\_%' ORDER BY 1")).rows) + JSON.stringify((await pg.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name <> 'attendance' ORDER BY 1")).rows);
   const before = await rest();
   await pg.exec(sql('hr_phase3.rollback.postgres.sql'));
   assert.strictEqual((await pg.query("SELECT count(*)::int n FROM information_schema.tables WHERE table_name = 'attendance'")).rows[0].n, 0);
-  assert.strictEqual((await pg.query("SELECT count(*)::int n FROM pg_proc WHERE proname = 'attendance_guard'")).rows[0].n, 0);
+  assert.strictEqual((await pg.query("SELECT (SELECT count(*) FROM pg_proc WHERE proname LIKE 'attendance\\_%') + (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'attendance\\_%') AS n")).rows[0].n, 0, 'no attendance function or trigger is left, on shifts and employees too');
   assert.strictEqual(await rest(), before, 'HR-1 and HR-2 objects untouched');
   await pg.exec(sql('hr_phase3.postgres.sql'));
   assert.strictEqual((await pg.query("SELECT count(*)::int n FROM information_schema.tables WHERE table_name = 'attendance'")).rows[0].n, 1);

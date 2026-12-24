@@ -11,8 +11,12 @@ BEGIN
   END IF;
 END $$;
 
+DROP TRIGGER IF EXISTS attendance_shift_guard_trg ON shifts;
+DROP TRIGGER IF EXISTS attendance_employee_guard_trg ON employees;
 DROP TRIGGER IF EXISTS attendance_guard_trg ON attendance;
 DROP TABLE IF EXISTS attendance;
 DROP FUNCTION IF EXISTS attendance_guard();
+DROP FUNCTION IF EXISTS attendance_shift_guard();
+DROP FUNCTION IF EXISTS attendance_employee_guard();
 
 COMMIT;

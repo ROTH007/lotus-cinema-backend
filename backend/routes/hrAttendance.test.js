@@ -338,8 +338,14 @@ test('HR-1 / HR-2 hooks: a checked-in shift is not edited or cancelled; ending s
   assert.strictEqual(end.status, 409); assert.strictEqual(end.body.code, 'OPEN_ATTENDANCE'); assert.strictEqual(end.body.open.shiftId, sh);
   assert.strictEqual(s.raw.prepare('SELECT status FROM employees WHERE employee_id = ?').get(e).status, 'ACTIVE');
   assert.strictEqual(s.raw.prepare("SELECT COUNT(*) AS n FROM shifts WHERE employee_id = ? AND status = 'CANCELLED'").get(e).n, 1, 'nothing else was cancelled by the refused ending');
+  // hand-run SQL meets the same floors as the routes (the SQLite demo twin of the Postgres triggers)
+  assert.throws(() => s.raw.prepare("UPDATE shifts SET status = 'CANCELLED', cancelled_by = 1, cancelled_at = 'now', cancel_reason = 'Plan changed' WHERE shift_id = ?").run(sh), /recorded check-in cannot be cancelled/);
+  s.raw.exec('SAVEPOINT floor'); // closing the assignment is undone again below
+  s.raw.prepare("UPDATE employee_assignments SET end_date = ?, closed_by = 1, closed_at = 'now' WHERE employee_id = ? AND end_date IS NULL").run(today(), e);
+  assert.throws(() => s.raw.prepare("UPDATE employees SET status = 'ENDED', end_date = ? WHERE employee_id = ?").run(today(), e), /still checked in/);
+  s.raw.exec('ROLLBACK TO floor; RELEASE floor');
   s.clock(at(D(1), '12:00')); await s.co(MGR1, sh);
-  const end2 = await s.call(HRA, 'POST', `/api/hr/employees/${e}/end`, { endDate: today(), reason: 'Resigned today', cancelFutureShifts: true });
+  const end2= await s.call(HRA, 'POST', `/api/hr/employees/${e}/end`, { endDate: today(), reason: 'Resigned today', cancelFutureShifts: true });
   assert.strictEqual(end2.status, 200, end2.text);
   assert.strictEqual(s.raw.prepare("SELECT status FROM shifts WHERE shift_id = ?").get(sh).status, 'PLANNED', 'the shift with a record is history, not cancelled');
   // a transfer while a night shift runs: the running shift and its record stay, the old branch can still check out; future shifts need the confirmation

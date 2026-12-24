@@ -1,7 +1,8 @@
 -- Phase 4 HR-3: attendance (Postgres). GENERATED from backend/hr/attendanceSchema.js.
 -- Written only. NOT run on any database. Run by hand, on an isolated test branch, after a backup; TEST and production each need their own approval.
 -- Needs the HR-1 and HR-2 tables first (sql/hr_phase1.postgres.sql, sql/hr_phase2.postgres.sql: employees, employee_assignments, shifts) and cinemas, users.
--- It adds ONE table, its four indexes, one function and one trigger. It changes no existing table, column, constraint or row. Safe to re-run.
+-- It adds ONE table, its four indexes, three functions and three triggers (one on attendance, one on shifts that refuses cancelling a checked-in shift,
+-- one on employees that refuses ending someone still checked in). It changes no existing table, column, constraint, trigger or row. Safe to re-run.
 -- Rollback: sql/hr_phase3.rollback.postgres.sql (refuses while any attendance row exists).
 BEGIN;
 
@@ -74,4 +75,22 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS attendance_guard_trg ON attendance;
 CREATE TRIGGER attendance_guard_trg BEFORE INSERT OR UPDATE OR DELETE ON attendance FOR EACH ROW EXECUTE FUNCTION attendance_guard();
+
+-- Floors on the two existing tables. Trigger names sort before shifts_guard_trg / employees_guard_trg, so each takes the per-person lock itself (re-entrant).
+CREATE OR REPLACE FUNCTION attendance_shift_guard() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(7001, OLD.employee_id);
+  IF EXISTS (SELECT 1 FROM attendance a WHERE a.shift_id = OLD.shift_id AND a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL) THEN RAISE EXCEPTION 'shift: a shift with a recorded check-in cannot be cancelled, void the attendance record first'; END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS attendance_shift_guard_trg ON shifts;
+CREATE TRIGGER attendance_shift_guard_trg BEFORE UPDATE ON shifts FOR EACH ROW WHEN (NEW.status = 'CANCELLED' AND OLD.status <> 'CANCELLED') EXECUTE FUNCTION attendance_shift_guard();
+CREATE OR REPLACE FUNCTION attendance_employee_guard() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(7001, OLD.employee_id);
+  IF EXISTS (SELECT 1 FROM attendance a WHERE a.employee_id = OLD.employee_id AND a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL AND a.clock_out_at IS NULL) THEN RAISE EXCEPTION 'employee: employment cannot end while the person is still checked in, check them out or correct the record first'; END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS attendance_employee_guard_trg ON employees;
+CREATE TRIGGER attendance_employee_guard_trg BEFORE UPDATE ON employees FOR EACH ROW WHEN (NEW.status = 'ENDED' AND OLD.status <> 'ENDED') EXECUTE FUNCTION attendance_employee_guard();
 COMMIT;

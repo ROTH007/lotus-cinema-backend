@@ -14,6 +14,10 @@
 //   - one live record per shift (partial unique index); a person's records never overlap in time, and a record cannot open while an earlier one is still open
 //   - Postgres: the trigger first takes pg_advisory_xact_lock(7001, employee_id), the SAME lock as shifts_guard and the transfer / end routes, so a check-in,
 //     a shift edit and a transfer for one person are serialized.
+// Two more floors, one on each existing table the routes already protect (the routes keep their friendlier 409s; these catch hand-run SQL and races):
+//   - a shift with a live record that has a real check-in cannot be CANCELLED (void the record first; an excused shift has no check-in and can be)
+//   - an employee with an open record (checked in, not out) cannot be ENDED (check out or correct first)
+// Both fire only on that status change, take the same per-person lock first, and touch nothing else: transfers, overnight check-outs and corrections are unaffected.
 const STAMP = (c) => `${c} IS NULL OR (length(${c}) = 16 AND substr(${c}, 5, 1) = '-' AND substr(${c}, 8, 1) = '-' AND substr(${c}, 11, 1) = 'T' AND substr(${c}, 14, 1) = ':' AND substr(${c}, 12, 2) BETWEEN '00' AND '23' AND substr(${c}, 15, 2) BETWEEN '00' AND '59')`;
 const REASON = (c, min) => `${c} IS NULL OR (length(trim(${c})) >= ${min} AND length(${c}) <= 300)`;
 
@@ -61,6 +65,11 @@ const SHIFT_OK = `EXISTS (SELECT 1 FROM shifts s WHERE s.shift_id = NEW.shift_id
 const TIMES_SAME = `NEW.clock_in_at IS OLD.clock_in_at AND NEW.clock_out_at IS OLD.clock_out_at`;
 const FIRST_OUT = `OLD.clock_in_at IS NOT NULL AND OLD.clock_out_at IS NULL AND NEW.clock_out_at IS NOT NULL AND NEW.clock_in_at = OLD.clock_in_at AND NEW.corrected_at IS OLD.corrected_at`;
 
+const LIVE_CHECK_IN = `EXISTS (SELECT 1 FROM attendance a WHERE a.shift_id = OLD.shift_id AND a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL)`;
+const OPEN_RECORD = `EXISTS (SELECT 1 FROM attendance a WHERE a.employee_id = OLD.employee_id AND a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL AND a.clock_out_at IS NULL)`;
+const MSG_CANCEL = 'shift: a shift with a recorded check-in cannot be cancelled, void the attendance record first';
+const MSG_END = 'employee: employment cannot end while the person is still checked in, check them out or correct the record first';
+
 const SQLITE_TRIGGERS = `
 CREATE TRIGGER IF NOT EXISTS attendance_guard_insert BEFORE INSERT ON attendance
 BEGIN
@@ -83,6 +92,14 @@ END;
 CREATE TRIGGER IF NOT EXISTS attendance_guard_delete BEFORE DELETE ON attendance
 BEGIN
   SELECT RAISE(ABORT, 'attendance: a record is never deleted, void it');
+END;
+CREATE TRIGGER IF NOT EXISTS attendance_shift_guard BEFORE UPDATE OF status ON shifts WHEN NEW.status = 'CANCELLED' AND OLD.status <> 'CANCELLED'
+BEGIN
+  SELECT RAISE(ABORT, '${MSG_CANCEL}') WHERE ${LIVE_CHECK_IN};
+END;
+CREATE TRIGGER IF NOT EXISTS attendance_employee_guard BEFORE UPDATE OF status ON employees WHEN NEW.status = 'ENDED' AND OLD.status <> 'ENDED'
+BEGIN
+  SELECT RAISE(ABORT, '${MSG_END}') WHERE ${OPEN_RECORD};
 END;
 `;
 
@@ -122,13 +139,32 @@ BEGIN
 END $$ LANGUAGE plpgsql;
 DROP TRIGGER IF EXISTS attendance_guard_trg ON attendance;
 CREATE TRIGGER attendance_guard_trg BEFORE INSERT OR UPDATE OR DELETE ON attendance FOR EACH ROW EXECUTE FUNCTION attendance_guard();
+
+-- Floors on the two existing tables. Trigger names sort before shifts_guard_trg / employees_guard_trg, so each takes the per-person lock itself (re-entrant).
+CREATE OR REPLACE FUNCTION attendance_shift_guard() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(7001, OLD.employee_id);
+  IF ${LIVE_CHECK_IN} THEN RAISE EXCEPTION '${MSG_CANCEL}'; END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS attendance_shift_guard_trg ON shifts;
+CREATE TRIGGER attendance_shift_guard_trg BEFORE UPDATE ON shifts FOR EACH ROW WHEN (NEW.status = 'CANCELLED' AND OLD.status <> 'CANCELLED') EXECUTE FUNCTION attendance_shift_guard();
+CREATE OR REPLACE FUNCTION attendance_employee_guard() RETURNS trigger AS $$
+BEGIN
+  PERFORM pg_advisory_xact_lock(7001, OLD.employee_id);
+  IF ${OPEN_RECORD} THEN RAISE EXCEPTION '${MSG_END}'; END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS attendance_employee_guard_trg ON employees;
+CREATE TRIGGER attendance_employee_guard_trg BEFORE UPDATE ON employees FOR EACH ROW WHEN (NEW.status = 'ENDED' AND OLD.status <> 'ENDED') EXECUTE FUNCTION attendance_employee_guard();
 `;
 
 const postgresSql = () =>
   `-- Phase 4 HR-3: attendance (Postgres). GENERATED from backend/hr/attendanceSchema.js.\n` +
   `-- Written only. NOT run on any database. Run by hand, on an isolated test branch, after a backup; TEST and production each need their own approval.\n` +
   `-- Needs the HR-1 and HR-2 tables first (sql/hr_phase1.postgres.sql, sql/hr_phase2.postgres.sql: employees, employee_assignments, shifts) and cinemas, users.\n` +
-  `-- It adds ONE table, its four indexes, one function and one trigger. It changes no existing table, column, constraint or row. Safe to re-run.\n` +
+  `-- It adds ONE table, its four indexes, three functions and three triggers (one on attendance, one on shifts that refuses cancelling a checked-in shift,\n` +
+  `-- one on employees that refuses ending someone still checked in). It changes no existing table, column, constraint, trigger or row. Safe to re-run.\n` +
   `-- Rollback: sql/hr_phase3.rollback.postgres.sql (refuses while any attendance row exists).\n` +
   `BEGIN;\n${tables('SERIAL PRIMARY KEY')}${POSTGRES_TRIGGERS}COMMIT;\n`;
 
@@ -145,9 +181,13 @@ BEGIN
   END IF;
 END $$;
 
+DROP TRIGGER IF EXISTS attendance_shift_guard_trg ON shifts;
+DROP TRIGGER IF EXISTS attendance_employee_guard_trg ON employees;
 DROP TRIGGER IF EXISTS attendance_guard_trg ON attendance;
 DROP TABLE IF EXISTS attendance;
 DROP FUNCTION IF EXISTS attendance_guard();
+DROP FUNCTION IF EXISTS attendance_shift_guard();
+DROP FUNCTION IF EXISTS attendance_employee_guard();
 
 COMMIT;
 `;
