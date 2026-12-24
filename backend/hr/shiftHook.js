@@ -17,10 +17,12 @@ async function lockEmployee(db, employeeId) {
 }
 
 // PLANNED shifts of one person that have not ended yet, starting on or after `fromDay`; optionally only at one branch.
-async function pendingShifts(db, { employeeId, cinemaId, fromDay }) {
+async function pendingShifts(db, { employeeId, cinemaId, fromDay, attendance }) {
   const p = [employeeId, fromDay, shopNow()];
   let where = "employee_id = ? AND status = 'PLANNED' AND shift_date >= ? AND (end_date || 'T' || end_time) > ?";
   if (cinemaId != null) { where += ' AND cinema_id = ?'; p.push(cinemaId); }
+  // HR-3: a shift someone has already checked in to is running, not "left behind": the plan is not rewritten under a record
+  if (attendance) where += " AND NOT EXISTS (SELECT 1 FROM attendance a WHERE a.shift_id = shifts.shift_id AND a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL)";
   return db.prepare(`SELECT shift_id, cinema_id, kind, shift_date, start_time, end_date, end_time FROM shifts WHERE ${where} ORDER BY shift_date, start_time`).all(...p);
 }
 

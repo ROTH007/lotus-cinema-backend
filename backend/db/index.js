@@ -116,6 +116,8 @@ async function initDb() {
     // Phase 4 HR-2 (shifts and days off): after the HR-1 tables. Postgres uses sql/hr_phase2.postgres.sql, run by hand.
     const shifts = require('../hr/shiftSchema');
     await h.exec(shifts.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + shifts.SQLITE_TRIGGERS);
+    const attendance = require('../hr/attendanceSchema');
+    await h.exec(attendance.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + attendance.SQLITE_TRIGGERS);
   }
   return h;
 }

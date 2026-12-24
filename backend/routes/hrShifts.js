@@ -29,6 +29,7 @@ const { branchesByCinema } = require('../utils/showtimeBranch');
 const { isMissingTable, isUniqueViolation } = require('../utils/dbErrors');
 const R = require('../hr/shiftRules');
 const hook = require('../hr/shiftHook');
+const attendanceHook = require('../hr/attendanceHook'); // HR-3: a shift someone has checked in to is not edited or cancelled
 const hr = require('./hr'); // the same rate-limit counters as the other HR routes: planning is not a way around them
 
 class ShiftError extends Error {
@@ -259,7 +260,9 @@ router.put('/shifts/:id', ...writes, wrap(async (req, res) => {
   const check = checkRow(ctx, { employeeId, cinemaId, kind: cur.kind, date, startTime, endTime }, now, R.addDays(shopDay(), R.RULES.horizonDays));
   if (!check.plan) fail(check.code === 'BAD_INPUT' || check.code === 'BAD_LENGTH' ? 400 : 409, check.code, check.error, check.with ? { with: check.with } : undefined);
   const p = check.plan;
+  const attOn = await attendanceHook.attendanceAvailable(db);
   const changed = await db.transaction(async () => {
+    if (attOn) { await hook.lockEmployee(db, employeeId); if (await attendanceHook.shiftsWithCheckIn(db, [id])) fail(409, 'HAS_ATTENDANCE', 'Someone has already checked in to this shift. Correct the attendance instead of changing the plan.'); }
     const info = await db.prepare('UPDATE shifts SET shift_date = ?, start_time = ?, end_date = ?, end_time = ?, note = ?, version = version + 1, updated_by = ?, updated_at = ? WHERE shift_id = ? AND version = ? AND status = \'PLANNED\'')
       .run(p.date, p.startTime, p.endDate, p.endTime, note, req.user.id, new Date().toISOString(), id, b.version);
     if (!info.changes) fail(409, 'STALE', 'Someone changed this shift. Refresh and try again.');
@@ -283,7 +286,12 @@ router.post('/roster/shifts/cancel', ...writes, wrap(async (req, res) => {
   if (rows.some((r) => r.status === 'CANCELLED')) fail(409, 'ALREADY_CANCELLED', 'One of these shifts was already cancelled.');
   const now = shopNow();
   if (rows.some((r) => `${r.end_date}T${r.end_time}` <= now)) fail(409, 'SHIFT_LOCKED', 'A shift that has already ended cannot be cancelled.');
+  const attOn = await attendanceHook.attendanceAvailable(db);
   await db.transaction(async () => {
+    if (attOn) {
+      for (const employeeId of new Set(rows.map((r) => Number(r.employee_id)))) await hook.lockEmployee(db, employeeId);
+      if (await attendanceHook.shiftsWithCheckIn(db, ids)) fail(409, 'HAS_ATTENDANCE', 'Someone has already checked in to one of these shifts. Correct the attendance instead of cancelling the plan.');
+    }
     const byEmp = new Map(); for (const r of rows) (byEmp.get(Number(r.employee_id)) || byEmp.set(Number(r.employee_id), []).get(Number(r.employee_id))).push(r);
     for (const [employeeId, list] of byEmp) await hook.cancelShifts(db, list, { actorId: req.user.id, reason, ip: req.ip, employeeId });
   })();
@@ -339,3 +347,4 @@ router.get('/employees/:id/shifts', ...privateReads, wrap(async (req, res) => {
 
 module.exports = router;
 module.exports.checkRow = checkRow;
+module.exports.ShiftError = ShiftError; // HR-3 answers with the same error type
