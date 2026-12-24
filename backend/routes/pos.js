@@ -13,8 +13,8 @@ const crypto = require('crypto');
 const express = require('express');
 const { getDb } = require('../db');
 const { ROLES } = require('../config/roles');
-const { bad, gate, scopeWhere, checkCinemaQuery, dayFilter } = require('../pos/access');
-const { buildReport } = require('../pos/report');
+const { bad, gate, scopeWhere, checkCinemaQuery, dayFilter, DAY } = require('../pos/access');
+const { buildReport, openItems } = require('../pos/report');
 const { latestRequest, voidOfSale } = require('../pos/voidData');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { isUniqueViolation, isMissingTable } = require('../utils/dbErrors');
@@ -270,6 +270,21 @@ router.get('/reports/summary', ...gate(ROLES.MANAGER, ROLES.SUPERADMIN), async (
   if (!dayFilter(req, res, w, p)) return; // validates from/to; the report builds its own filters from the same values
   const cinemaId = req.pos.cinemaId !== null ? req.pos.cinemaId : req.query.cinemaId !== undefined ? Number(req.query.cinemaId) : null;
   res.json(await buildReport(getDb(), { cinemaId, from: req.query.from || null, to: req.query.to || null }));
+});
+
+// One Phnom Penh day for the close: that day's sales, the refunds that went back that day, net, counts, and (all cinemas only) per cinema.
+// Read-only and never locked: nothing is written, and no day is "closed" by asking for it. `openItems` is what is outstanding NOW.
+const realDay = (s) => DAY.test(s) && new Date(`${s}T00:00:00Z`).toISOString().slice(0, 10) === s;
+router.get('/reports/daily-close', ...gate(ROLES.MANAGER, ROLES.SUPERADMIN), async (req, res) => {
+  if (!checkCinemaQuery(req, res)) return;
+  const today = todayPhnomPenh();
+  const date = req.query.date === undefined ? today : String(req.query.date);
+  if (!realDay(date)) return bad(res, 400, 'BAD_DATE', 'date must be a real day, YYYY-MM-DD');
+  if (date > today) return bad(res, 400, 'FUTURE_DATE', 'That day has not happened yet in Phnom Penh.');
+  const cinemaId = req.pos.cinemaId !== null ? req.pos.cinemaId : req.query.cinemaId !== undefined ? Number(req.query.cinemaId) : null;
+  const db = getDb();
+  const [report, open] = await Promise.all([buildReport(db, { cinemaId, from: date, to: date, byCinema: true }), openItems(db, { cinemaId })]);
+  res.set('Cache-Control', 'no-store').json({ ...report, date, isToday: date === today, timeZone: 'Asia/Phnom_Penh', financiallyLocked: false, generatedAt: new Date().toISOString(), openItems: open });
 });
 
 // The void tables come from sql/pos_phase3c_voids.postgres.sql: until it is run, the sale list says so instead of a bare 500.

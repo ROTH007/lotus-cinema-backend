@@ -14,7 +14,8 @@ const rangeWhere = (col, from, to) => {
 const num = (v) => Number(v || 0);
 
 // scope: { cinemaId: number | null }, range: { from, to } as 'YYYY-MM-DD' or null.
-async function buildReport(db, { cinemaId = null, from = null, to = null } = {}) {
+// byCinema: add the per-cinema rows (only when the scope is all cinemas). Off by default so the existing report is unchanged.
+async function buildReport(db, { cinemaId = null, from = null, to = null, byCinema: wantCinemas = false } = {}) {
   const saleF = rangeWhere('s.sale_day', from, to);
   const voidF = rangeWhere('v.void_day', from, to);
   if (cinemaId !== null) {
@@ -66,6 +67,20 @@ async function buildReport(db, { cinemaId = null, from = null, to = null } = {})
     .map((r) => ({ userId: r.userId, username: r.username, salesCount: r.sold, grossCents: r.soldCents, voidCount: r.voided, voidCents: r.voidedCents, netCents: r.soldCents - r.voidedCents }))
     .sort((a, b) => b.netCents - a.netCents || a.userId - b.userId);
 
+  let byCinema = null;
+  if (wantCinemas && cinemaId === null) {
+    const [sc, vc, names] = await Promise.all([
+      db.prepare(`SELECT s.cinema_id AS id, COUNT(*) AS n, SUM(s.total_cents) AS cents FROM pos_sales s${sWhere} GROUP BY s.cinema_id`).all(...saleF.p),
+      db.prepare(`SELECT v.cinema_id AS id, COUNT(*) AS n, SUM(v.refund_cents) AS cents FROM pos_voids v${vWhere} GROUP BY v.cinema_id`).all(...voidF.p),
+      db.prepare('SELECT cinema_id AS id, name FROM cinemas ORDER BY cinema_id').all(),
+    ]);
+    const rows = new Map(names.map((c) => [Number(c.id), { cinemaId: Number(c.id), name: c.name, salesCount: 0, grossCents: 0, voidCount: 0, voidCents: 0 }]));
+    const at = (id) => rows.get(Number(id)) || rows.set(Number(id), { cinemaId: Number(id), name: `#${id}`, salesCount: 0, grossCents: 0, voidCount: 0, voidCents: 0 }).get(Number(id));
+    for (const r of sc) Object.assign(at(r.id), { salesCount: num(r.n), grossCents: num(r.cents) });
+    for (const r of vc) Object.assign(at(r.id), { voidCount: num(r.n), voidCents: num(r.cents) });
+    byCinema = [...rows.values()].map((c) => ({ ...c, netCents: c.grossCents - c.voidCents }));
+  }
+
   const sum = (rows, k) => rows.reduce((n, r) => n + r[k], 0);
   const grossCents = sum(byDay, 'grossCents');
   const voidCents = sum(byDay, 'voidCents');
@@ -86,7 +101,27 @@ async function buildReport(db, { cinemaId = null, from = null, to = null } = {})
     byDay,
     byItem,
     byCashier,
+    ...(byCinema ? { byCinema } : {}),
   };
 }
 
-module.exports = { buildReport };
+// What is still open RIGHT NOW (not on any reporting day): void requests waiting for a decision, and approved refunds whose cash has not
+// gone back yet. Information only: nothing here is counted in a day's totals until the cash is refunded (then it counts on that day).
+async function openItems(db, { cinemaId = null, now = new Date() } = {}) {
+  const at = now.toISOString();
+  const rows = await db
+    .prepare(`SELECT r.status, COUNT(*) AS n, SUM(s.total_cents) AS cents, MIN(r.created_at) AS oldest, MIN(r.approval_expires_at) AS soonest
+                FROM pos_void_requests r JOIN pos_sales s ON s.sale_id = r.sale_id
+               WHERE (r.status = 'PENDING' OR (r.status = 'APPROVED' AND r.approval_expires_at > ?))${cinemaId !== null ? ' AND r.cinema_id = ?' : ''}
+               GROUP BY r.status`)
+    .all(...(cinemaId !== null ? [at, cinemaId] : [at]));
+  const by = (st) => rows.find((r) => r.status === st);
+  const p = by('PENDING'), a = by('APPROVED');
+  return {
+    asOf: at,
+    pending: { count: num(p && p.n), cents: num(p && p.cents), oldestRequestedAt: (p && p.oldest) || null },
+    approvedNotRefunded: { count: num(a && a.n), cents: num(a && a.cents), firstExpiresAt: (a && a.soonest) || null },
+  };
+}
+
+module.exports = { buildReport, openItems };
