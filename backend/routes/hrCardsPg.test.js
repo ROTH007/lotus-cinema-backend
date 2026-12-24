@@ -119,6 +119,25 @@ test('HR-4a routes on Postgres through the real adapter: private photo, one-time
   ok((await call(HRA, 'POST', `/api/hr/employees/${h}/card`)).body.code === 'ALREADY_ENDED', 'an ended person gets no card');
   ok((await call(HRA, 'POST', `/api/hr/employees/${e}/card`)).status === 201, 'after a revoke a new card can be issued');
   ok(Number((await rows("SELECT count(*) AS n FROM employee_cards WHERE status = 'ISSUED'"))[0].n) === 1, 'one live card in the whole database');
+  // ---- the pepper is missing: issue and reissue fail safely (503), nothing is written or revoked, the secret is not echoed
+  const k = await mkEmp('Lim Rotha'); await put(HRA, `/api/hr/employees/${k}/photo`, jpeg());
+  const liveBefore = await rows("SELECT card_id FROM employee_cards WHERE employee_id = $1 AND status = 'ISSUED'", [e]);
+  const cardsBefore = Number((await rows('SELECT count(*) AS n FROM employee_cards'))[0].n);
+  delete process.env.HR_CARD_TOKEN_PEPPER;
+  const noPep = await call(HRA, 'POST', `/api/hr/employees/${k}/card`);
+  const noPepRe = await call(HRA, 'POST', `/api/hr/employees/${e}/card/reissue`, { reason: 'Lost again' });
+  const noPepState = await call(HRA, 'GET', `/api/hr/employees/${k}/card`);
+  process.env.HR_CARD_TOKEN_PEPPER = PEPPER;
+  ok(noPep.status === 503 && noPep.body.code === 'CARD_NOT_CONFIGURED' && noPepRe.status === 503 && noPepRe.body.code === 'CARD_NOT_CONFIGURED', 'no pepper: issue and reissue answer 503 CARD_NOT_CONFIGURED', [noPep.status, noPepRe.status]);
+  ok(Number((await rows('SELECT count(*) AS n FROM employee_cards'))[0].n) === cardsBefore && (await rows("SELECT card_id FROM employee_cards WHERE employee_id = $1 AND status = 'ISSUED'", [e]))[0].card_id === liveBefore[0].card_id, 'no pepper: no card written, the live card was not revoked');
+  ok(noPepState.status === 200 && noPepState.body.configured === false && !noPep.text.includes(PEPPER), 'no pepper: the state says not configured, the secret is never echoed');
+  ok((await call(HRA, 'POST', `/api/hr/employees/${k}/card`)).status === 201, 'with the pepper back, issuing works');
+  // ---- malformed images are refused before anything is stored; the photo is private to signed-in HR
+  const photosBefore = Number((await rows('SELECT count(*) AS n FROM employee_photos'))[0].n);
+  const junk = [['text', Buffer.from('not an image at all, only words')], ['svg', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>1</script></svg>')], ['truncated jpeg', jpeg().subarray(0, 60)], ['empty', Buffer.alloc(0)]];
+  for (const [name, buf] of junk) { const r = await put(HRA, `/api/hr/employees/${f}/photo`, buf); ok(r.status >= 400 && r.status < 500 && /^(BAD_IMAGE|BAD_IMAGE_TYPE|NO_IMAGE)$/.test(r.body && r.body.code), `malformed image (${name}) refused`, [r.status, r.text.slice(0, 80)]); }
+  ok(Number((await rows('SELECT count(*) AS n FROM employee_photos'))[0].n) === photosBefore, 'refused images stored nothing');
+  ok((await fetch(`${base}/api/hr/employees/${e}/photo`)).status === 401, 'the photo is not public: 401 without a session');
   assert.deepStrictEqual(bad, [], `${bad.length} of ${n} checks failed`);
   console.log(`hrCardsPg: ${n} checks`);
 });

@@ -85,6 +85,13 @@ SQL: `sql/hr_phase4a.postgres.sql` and `sql/hr_phase4a.rollback.postgres.sql`, G
 - Photos: an upload is validated and REBUILT on the server (`utils/imageClean.js`): JPG, PNG or WebP only, 200 to 2000 pixels a side, at most 512 KB, no animation; EXIF/GPS, XMP, ICC, comments, text chunks and any bytes after the end of the image are dropped. The browser also crops to 3:4 and re-encodes. Stored in the database, served only to a signed-in HR / Superadmin with `private, no-store`. A new photo replaces the old one, which is kept and never shown.
 - Card design: CR80 (85.6 x 54 mm) front and back, or one A4 sheet with both faces and cut marks, in the Lotus red-and-black identity; the back is printed in English and Khmer.
 
+### Retained photos: privacy limits (read before go-live)
+- **Replaced photos are kept, not erased.** A database trigger forbids deleting a photo, and no route serves a replaced one: only the active photo is readable. They are still personal data in the database, in every database backup and in every Neon branch / point-in-time copy made while they exist.
+- **An ended employee's photo is kept** (an ended record is final). HR / Superadmin can still read the active photo from the record; the card is already revoked.
+- **There is no erasure button.** A legal erasure or retention request is a deliberate owner-run database step (the guard trigger must be disabled for that statement and re-enabled), done on the branch, then on production, then in the backups according to their retention. Decide the retention period with the owner before go-live.
+- **Metadata removal is structural, not visual.** The rebuilt file keeps only the whitelisted image segments (no EXIF/GPS, camera, XMP, ICC, comments, trailing bytes), but the pixels are not decoded: the face itself is, of course, still in the picture. Keep database backups as protected as the rest of the HR data (they hold the photos, unlike the pepper).
+- **A printed card carries the photo.** Printing is the HR officer's browser and printer: the page is not stored by the server, but the browser's own print spool or PDF is outside our control.
+
 ## API (`/api/hr`)
 `GET /employees/:id/card`, `POST /employees/:id/card` (issue), `POST /employees/:id/card/reissue` { reason }, `POST /employees/:id/card/revoke` { reason }, `POST /employees/:id/card/printed` { layout }, `PUT /employees/:id/photo` (the image bytes), `GET /employees/:id/photo`. Audit (entity `employee`): HR_CARD_ISSUED, HR_CARD_REISSUED, HR_CARD_REVOKED (also written when employment ends), HR_CARD_PRINTED, HR_PHOTO_SET. None carries a token or a hash.
 
