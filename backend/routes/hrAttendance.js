@@ -301,11 +301,11 @@ router.get('/employees/:id/attendance', ...privateReads, wrap(async (req, res) =
   if (!id || !(await db.prepare('SELECT employee_id FROM employees WHERE employee_id = ?').get(id))) fail(404, 'NOT_FOUND', 'Employee not found');
   const today = shopNow().slice(0, 10);
   const from = S.isDay(req.query.from) ? req.query.from : S.addDays(today, -30), to = S.isDay(req.query.to) ? req.query.to : today;
-  const rows = await db.prepare(`SELECT a.attendance_id, a.shift_id, a.cinema_id, a.clock_in_at, a.clock_out_at, a.mark, a.excuse_reason, a.status, a.version, a.corrected_at, a.correction_reason, a.voided_at, a.void_reason,
+  const rows = await db.prepare(`SELECT a.attendance_id, a.shift_id, a.cinema_id, a.clock_in_at, a.clock_out_at, a.mark, a.excuse_reason, a.status AS att_status, a.version, a.corrected_at, a.correction_reason, a.voided_at, a.void_reason,
       ${SHIFT_COLS} FROM attendance a JOIN shifts s ON s.shift_id = a.shift_id WHERE a.employee_id = ? AND s.shift_date >= ? AND s.shift_date <= ? ORDER BY s.shift_date DESC, s.start_time DESC, a.attendance_id DESC LIMIT 200`).all(id, from, to);
   NO_STORE(res).json({ records: rows.map((r) => { const p = S.fromRow(r); return {
     id: Number(r.attendance_id), shiftId: Number(r.shift_id), cinemaId: Number(r.cinema_id), date: p.date, startTime: p.startTime, endDate: p.endDate, endTime: p.endTime, plannedMinutes: p.minutes,
-    clockIn: r.clock_in_at || null, clockOut: r.clock_out_at || null, excused: r.mark === 'EXCUSED' ? r.excuse_reason : null, status: r.status, version: Number(r.version),
+    clockIn: r.clock_in_at || null, clockOut: r.clock_out_at || null, excused: r.mark === 'EXCUSED' ? r.excuse_reason : null, status: r.att_status, version: Number(r.version),
     actualMinutes: r.clock_in_at && r.clock_out_at ? A.abs(r.clock_out_at) - A.abs(r.clock_in_at) : null,
     correctedAt: r.corrected_at || null, correctionReason: r.correction_reason || null, voidedAt: r.voided_at || null, voidReason: r.void_reason || null }; }) });
 }));

@@ -290,7 +290,9 @@ test('branch permissions: another branch is 404 everywhere, managers see roster-
   const raw = JSON.stringify((await s.board(MGR1, `from=${D(1)}`)).body);
   assert.ok(!raw.includes(PHONE) && !/phone|emergency|hireDate|userId|account/i.test(raw), 'no private tier for managers');
   assert.strictEqual((await s.call(MGR1, 'GET', `/api/hr/employees/${e}/attendance`)).status, 403, 'the per-person history is HR / Superadmin only');
-  assert.strictEqual((await s.call(HRA, 'GET', `/api/hr/employees/${e}/attendance?from=${D(0)}&to=${D(3)}`)).body.records.length, 1);
+  const mineList = (await s.call(HRA, 'GET', `/api/hr/employees/${e}/attendance?from=${D(0)}&to=${D(3)}`)).body.records;
+  assert.strictEqual(mineList.length, 1);
+  assert.strictEqual(mineList[0].status, 'ACTIVE', 'the record\'s own status (ACTIVE / VOIDED), not the shift\'s');
   assert.strictEqual((await s.call(SUPER, 'GET', `/api/hr/employees/${e}/attendance?from=${D(0)}&to=${D(3)}`)).status, 200);
   const hrView = item(await s.board(HRA, `from=${D(1)}`), sh); assert.strictEqual(hrView.attendance.inBy !== undefined, true, 'HR sees who pressed the button');
   assert.strictEqual(item(await s.board(MGR1, `from=${D(1)}`), sh).attendance.inBy, undefined);
