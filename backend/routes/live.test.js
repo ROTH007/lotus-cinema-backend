@@ -12,6 +12,9 @@ const { sign } = require('../config/auth');
 const { endOfShopDay } = require('../utils/shopTime');
 const { buildReport } = require('../pos/report');
 const { freshDb } = require('./posTestKit');
+const hrSchema = require('../hr/schema');
+const shiftSchema = require('../hr/shiftSchema');
+const attSchema = require('../hr/attendanceSchema');
 const createLiveRouter = require('./live');
 const { runtimeMinutes, screeningState } = require('./live');
 
@@ -74,8 +77,10 @@ function seed() {
   waitingRequest(sale(1, 250));
 }
 
-async function setup(t, { warnings = [{ code: 'KIOSK_OFFLINE', severity: 'warn' }], kiosks, partTimeoutMs = 4000, noSeed = false } = {}) {
+async function setup(t, { warnings = [{ code: 'KIOSK_OFFLINE', severity: 'warn' }], kiosks, partTimeoutMs = 4000, noSeed = false, hrTables = true } = {}) {
   db = freshDb();
+  // HR-5a: the `staff` part reads the HR tables; with them present and empty it is a real zero, without them it is unavailable (tested below)
+  if (hrTables) db.raw.exec(hrSchema.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + hrSchema.SQLITE_TRIGGERS + shiftSchema.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + shiftSchema.SQLITE_TRIGGERS + attSchema.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + attSchema.SQLITE_TRIGGERS);
   if (!noSeed) seed();
   const clock = { t: NOW };
   const devices = [{ id: 1, cinemaId: 1, state: 'ONLINE' }, { id: 2, cinemaId: 2, state: 'OFFLINE' }, { id: 3, cinemaId: 1, state: 'UNKNOWN' }];
@@ -104,7 +109,7 @@ test('online revenue is CONFIRMED and PAID bookings inside the Phnom Penh day; p
   assert.deepStrictEqual([o.online.paidCount, o.online.paidCents], [3, 3800], 'b1 $12 + b2 $20 (first second of the day) + b8 $6 (last second); not b3 (23:59:59 before), not b4 (payment not PAID), not b7 (cancelled), not b9 (tomorrow)');
   assert.deepStrictEqual([o.online.pendingPayment.count, o.online.pendingPayment.cents], [2, 1350], 'waiting for payment: shown apart and not in the paid figure');
   assert.deepStrictEqual([o.pos.salesCount, o.pos.grossCents, o.pos.refundCount, o.pos.refundCents, o.pos.netCents], [3 + 1, 5850, 1, 600, 5250]);
-  assert.deepStrictEqual(Object.keys(o).sort(), ['branches', 'day', 'generatedAt', 'online', 'operations', 'pos', 'scope', 'screenings', 'system', 'timeZone', 'unavailable']);
+  assert.deepStrictEqual(Object.keys(o).sort(), ['branches', 'day', 'generatedAt', 'online', 'operations', 'pos', 'scope', 'screenings', 'staff', 'system', 'timeZone', 'unavailable']);
   assert.ok(!/combined|grandTotal|totalRevenue/i.test(JSON.stringify(o)), 'no figure adds POS and online together');
   const rep = await buildReport(db, { from: DAY, to: DAY });
   assert.deepStrictEqual([o.pos.grossCents, o.pos.refundCents, o.pos.netCents], [rep.grossCents, rep.voidCents, rep.netCents], 'POS is the same buildReport as the Daily close');
@@ -173,6 +178,9 @@ test('a part that cannot be read is null and named, never a zero; the other part
   const sl = (await slow.get(SUPER)).body;
   assert.ok(Date.now() - t0 < 2500, 'a hung part does not hang the dashboard');
   assert.deepStrictEqual([sl.system, sl.unavailable.includes('system'), sl.pos.netCents], [null, true, 5250]);
+  const noHr = await setup(t, { hrTables: false });
+  const nh = (await noHr.get(SUPER)).body;
+  assert.deepStrictEqual([nh.staff, nh.unavailable.includes('staff'), nh.pos.grossCents], [null, true, 1850 + 4000], 'no HR tables: staff is unavailable, not "0 on duty"; the rest answers');
   const none = await setup(t, { noSeed: true }); // an empty but working day is a real zero, and says nothing is unavailable
   raw().exec('CREATE TABLE movies (movie_id INTEGER PRIMARY KEY, title TEXT, title_km TEXT, runtime TEXT); CREATE TABLE halls (hall_id INTEGER PRIMARY KEY, hall_name TEXT, cinema_id INTEGER); CREATE TABLE showtimes (showtime_id INTEGER PRIMARY KEY, movie_id INTEGER, hall_id INTEGER, show_date TEXT, start_time TEXT, base_price REAL, screen_type TEXT); CREATE TABLE show_seats (show_seat_id INTEGER PRIMARY KEY, showtime_id INTEGER, seat_id INTEGER, status TEXT, price REAL); CREATE TABLE bookings (booking_id INTEGER PRIMARY KEY, booking_ref TEXT, user_id INTEGER, showtime_id INTEGER, total_price REAL, status TEXT, created_at TEXT); CREATE TABLE payments (payment_id INTEGER PRIMARY KEY, booking_id INTEGER, method TEXT, txn_ref TEXT, amount REAL, payment_status TEXT, expires_at TEXT, paid_at TEXT); CREATE TABLE branch_closure_requests (request_id INTEGER PRIMARY KEY, status TEXT);');
   const z = (await none.get(SUPER)).body;

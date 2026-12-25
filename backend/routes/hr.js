@@ -463,3 +463,5 @@ module.exports.readLimit = readLimit; // shared with routes/hrShifts.js: one cou
 module.exports.writeLimit = writeLimit;
 module.exports.ATTENTION_SQL = ATTENTION_SQL;
 module.exports.warningsOf = warningsOf;
+module.exports.BASE = BASE; // the HR-5a overview counts "needs attention" with the very same FROM and WHERE as the employee list
+module.exports.ATTENTION_SQL = ATTENTION_SQL;

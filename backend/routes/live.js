@@ -16,7 +16,8 @@ const { ROLES } = require('../config/roles');
 const { scopedRole } = require('../utils/managerScope');
 const { asyncRouter } = require('../utils/asyncHandler');
 const { rateLimit } = require('../utils/rateLimit');
-const { shopDay } = require('../utils/shopTime');
+const { shopDay, shopNow } = require('../utils/shopTime');
+const workforce = require('../hr/workforceStats');
 const { kioskState } = require('../utils/kioskState');
 const { branchesByCinema } = require('../utils/showtimeBranch');
 const { buildReport, openItems } = require('../pos/report');
@@ -67,7 +68,7 @@ module.exports = function createLiveRouter({ systemWarnings = async () => [], li
     const hall = scoped ? ' AND h.cinema_id = ?' : '';
     const hallArgs = scoped ? [me.cinemaId] : [];
 
-    const [pos, online, screenings, branchRows, operations, system] = await Promise.all([
+    const [pos, online, screenings, branchRows, operations, system, staff] = await Promise.all([
       part('pos', async () => {
         const r = await buildReport(db, { cinemaId: me.cinemaId, from: day, to: day, byCinema: !scoped });
         const o = await openItems(db, { cinemaId: me.cinemaId, now: new Date(t) });
@@ -124,6 +125,8 @@ module.exports = function createLiveRouter({ systemWarnings = async () => [], li
         const w = await systemWarnings();
         return { level: w.some((x) => x.severity === 'critical') ? 'critical' : w.some((x) => x.severity === 'warn') ? 'attention' : 'ok', warnings: w.filter((x) => x.severity !== 'info').length };
       }) : Promise.resolve(undefined),
+      // HR-5a: staff on duty, from OPEN attendance records. Counts only, no name. Null (named in `unavailable`) when the HR tables are not there: never a fake zero.
+      part('staff', () => workforce.staffOnDuty(db, { cinemaId: me.cinemaId, now: shopNow(new Date(t)) })),
     ]);
 
     // each branch row carries its own POS figure and its own online figure side by side; they are never summed
@@ -133,12 +136,12 @@ module.exports = function createLiveRouter({ systemWarnings = async () => [], li
       return { ...b, posNetCents: scoped ? (pos ? pos.netCents : null) : pos && pos.byCinema ? (p ? p.netCents : 0) : null, onlinePaidCents: scoped ? (online ? online.paidCents : null) : online && online.byCinema ? (o ? o.paidCents : 0) : null };
     });
     return { generatedAt: new Date(t).toISOString(), day, timeZone: 'Asia/Phnom_Penh', scope: { allCinemas: !scoped },
-      pos: pos && { ...pos, byCinema: undefined }, online: online && { ...online, byCinema: undefined }, screenings, branches, operations, ...(system !== undefined ? { system } : {}), unavailable };
+      pos: pos && { ...pos, byCinema: undefined }, online: online && { ...online, byCinema: undefined }, screenings, branches, operations, staff, ...(system !== undefined ? { system } : {}), unavailable };
   }
 
   router.get('/live', auth, scopedRole(ROLES.MANAGER, ROLES.SUPERADMIN), limit, async (req, res) => {
     const me = { id: req.user.id, role: req.userRole, cinemaId: req.scope.cinemaId };
-    const t = now();
+    const t = now(), started = Date.now();
     const k = `${me.role}|${me.cinemaId}`;
     const hit = cache.get(k);
     let value;
@@ -147,7 +150,7 @@ module.exports = function createLiveRouter({ systemWarnings = async () => [], li
       if (!inflight.has(k)) inflight.set(k, build(me, t).then((v) => { if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value); cache.set(k, { at: t, value: v }); return v; }).finally(() => inflight.delete(k)));
       value = await inflight.get(k);
     }
-    res.set('Cache-Control', 'no-store').json(value);
+    res.set('Cache-Control', 'no-store').set('Server-Timing', `live;dur=${Date.now() - started}`).json(value);
   });
 
   return router;
