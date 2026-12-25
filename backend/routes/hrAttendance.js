@@ -150,47 +150,63 @@ router.get('/attendance', ...reads, wrap(async (req, res) => {
 }));
 
 // ================= live buttons (the server's clock, never the browser's)
-router.post('/attendance/check-in', ...writes, wrap(async (req, res) => {
-  const db = getDb();
-  const shiftId = toId(req.body && req.body.shiftId); if (!shiftId) fail(400, 'BAD_INPUT', 'shiftId must be a shift id.');
+// The two writes are plain functions so the QR scan (HR-4b) records through EXACTLY this code. `tx` is optional: { before(sh) } runs inside the transaction after the per-person
+// lock and before anything is written (the scan re-checks its ticket and the card there); { after({ attendanceId, now }) } runs in the same transaction after the write.
+async function recordCheckIn(db, req, shiftId, tx = {}) {
   const sh = await loadShift(db, req, shiftId);
   if (sh.emp_status === 'ENDED') fail(409, 'ALREADY_ENDED', 'This employment has ended.');
-  let stamped;
+  let stamped, attendanceId;
   try {
     await db.transaction(async () => {
       await shiftHook.lockEmployee(db, Number(sh.employee_id));
+      if (tx.before) await tx.before(sh);
       const now = shopNow(); stamped = now;
       const d = A.checkInDecision(S.fromRow(sh), now); if (!d.ok) fail(409, d.code, d.error);
       const cur = await liveRecord(db, shiftId);
       if (cur) fail(409, cur.mark ? 'EXCUSED_SHIFT' : 'ALREADY_CHECKED_IN', cur.mark ? 'This shift was marked as an excused absence. Void the excuse first.' : 'This person has already checked in for this shift.', { record: { clockIn: cur.clock_in_at, version: Number(cur.version) } });
       const c = await clash(db, Number(sh.employee_id), 0, now, null); if (c) fail(409, c.code, c.error, { with: c.with });
-      await db.prepare('INSERT INTO attendance (shift_id, employee_id, cinema_id, clock_in_at, in_by, created_by, created_at) VALUES (?,?,?,?,?,?,?)')
+      const ins = await db.prepare('INSERT INTO attendance (shift_id, employee_id, cinema_id, clock_in_at, in_by, created_by, created_at) VALUES (?,?,?,?,?,?,?)')
         .run(shiftId, Number(sh.employee_id), Number(sh.cinema_id), now, req.user.id, req.user.id, new Date().toISOString());
+      attendanceId = Number(ins.lastInsertRowid);
+      if (tx.after) await tx.after({ attendanceId, now });
     })();
   } catch (e) {
     if (isUniqueViolation(e)) { const cur = await liveRecord(db, shiftId); fail(409, 'ALREADY_CHECKED_IN', 'This person has already checked in for this shift.', { record: cur ? { clockIn: cur.clock_in_at, version: Number(cur.version) } : null }); }
     throw e;
   }
+  return { stamped, attendanceId, sh };
+}
+router.post('/attendance/check-in', ...writes, wrap(async (req, res) => {
+  const db = getDb();
+  const shiftId = toId(req.body && req.body.shiftId); if (!shiftId) fail(400, 'BAD_INPUT', 'shiftId must be a shift id.');
+  const { stamped } = await recordCheckIn(db, req, shiftId);
   res.status(201).json({ ok: true, item: await oneView(db, req, shiftId, stamped) });
 }));
 
-router.post('/attendance/check-out', ...writes, wrap(async (req, res) => {
-  const db = getDb(); const b = req.body || {};
-  const shiftId = toId(b.shiftId); if (!shiftId) fail(400, 'BAD_INPUT', 'shiftId must be a shift id.');
-  if (b.version !== undefined && !Number.isInteger(b.version)) fail(400, 'BAD_INPUT', 'version must be a whole number.');
+async function recordCheckOut(db, req, shiftId, version, tx = {}) {
   const sh = await loadShift(db, req, shiftId);
-  let stamped;
+  let stamped, attendanceId;
   await db.transaction(async () => {
     await shiftHook.lockEmployee(db, Number(sh.employee_id));
+    if (tx.before) await tx.before(sh);
     const now = shopNow(); stamped = now;
     const cur = await liveRecord(db, shiftId);
     if (cur && cur.mark) fail(409, 'NOT_CHECKED_IN', 'This person has not checked in for this shift.');
     const d = A.checkOutDecision(S.fromRow(sh), asRec(cur), now); if (!d.ok) fail(409, d.code, d.error);
-    if (b.version !== undefined && Number(cur.version) !== b.version) fail(409, 'STALE', 'Someone changed this record. Refresh and try again.');
+    if (version !== undefined && Number(cur.version) !== version) fail(409, 'STALE', 'Someone changed this record. Refresh and try again.');
     const info = await db.prepare("UPDATE attendance SET clock_out_at = ?, out_by = ?, version = version + 1 WHERE attendance_id = ? AND status = 'ACTIVE' AND clock_out_at IS NULL AND version = ?")
       .run(now, req.user.id, Number(cur.attendance_id), Number(cur.version));
     if (!info.changes) fail(409, 'STALE', 'Someone changed this record. Refresh and try again.');
+    attendanceId = Number(cur.attendance_id);
+    if (tx.after) await tx.after({ attendanceId, now });
   })();
+  return { stamped, attendanceId, sh };
+}
+router.post('/attendance/check-out', ...writes, wrap(async (req, res) => {
+  const db = getDb(); const b = req.body || {};
+  const shiftId = toId(b.shiftId); if (!shiftId) fail(400, 'BAD_INPUT', 'shiftId must be a shift id.');
+  if (b.version !== undefined && !Number.isInteger(b.version)) fail(400, 'BAD_INPUT', 'version must be a whole number.');
+  const { stamped } = await recordCheckOut(db, req, shiftId, b.version);
   res.json({ ok: true, item: await oneView(db, req, shiftId, stamped) });
 }));
 
@@ -311,3 +327,6 @@ router.get('/employees/:id/attendance', ...privateReads, wrap(async (req, res) =
 }));
 
 module.exports = router;
+// what the QR scan (routes/hrScan.js) shares: it records through these very functions
+module.exports.shared = { loadShift, liveRecord, oneView, clash, canPlan, recordCheckIn, recordCheckOut };
+module.exports.answer = answer;

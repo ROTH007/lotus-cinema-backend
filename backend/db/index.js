@@ -120,6 +120,8 @@ async function initDb() {
     await h.exec(attendance.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + attendance.SQLITE_TRIGGERS);
     const cards = require('../hr/cardSchema'); // HR-4a: ID cards and private photos (Postgres: sql/hr_phase4a.postgres.sql, run by hand)
     await h.exec(cards.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + cards.SQLITE_TRIGGERS);
+    const scans = require('../hr/scanSchema'); // HR-4b: the QR scan log (Postgres: sql/hr_phase4b.postgres.sql, run by hand)
+    await h.exec(scans.tables('INTEGER PRIMARY KEY AUTOINCREMENT') + scans.SQLITE_TRIGGERS);
   }
   return h;
 }
