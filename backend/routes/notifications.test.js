@@ -178,16 +178,16 @@ test('a database without the closure table (not migrated) still answers: that so
   await s.ask(A);
   s.next();
   const r = await s.get(SUPER);
-  assert.deepStrictEqual([r.status, r.body.unavailable, r.body.items.map((i) => i.type)], [200, ['closure'], ['VOID_REQUEST_PENDING']]);
+  assert.deepStrictEqual([r.status, r.body.unavailable, r.body.items.map((i) => i.type)], [200, ['closure', 'hr'], ['VOID_REQUEST_PENDING']]);
 });
 
-test('the bell cannot cause many queries: 4 at most on a miss, and none for a repeat inside 15 seconds; rate limited per user', async (t) => {
+test('the bell cannot cause many queries: 7 at most on a miss, and none for a repeat inside 15 seconds; rate limited per user', async (t) => {
   const s = await setup(t);
   await s.ask(A);
   const q = async (who) => { s.next(); queries = 0; await s.get(who); return queries; };
   const miss = { cashier: await q(A), manager: await q(MGR1), super: await q(SUPER) };
-  // each count includes the one account lookup `auth` makes for every request; the Superadmin's has one more (HR: an ended employee whose account is still active)
-  assert.ok(miss.cashier <= 2 && miss.manager <= 3 && miss.super <= 4, JSON.stringify(miss));
+  // each count includes the one account lookup `auth` makes for every request; the HR items (HR-5b) add three bounded reads for a manager (incomplete records, lately) or the Superadmin (+ account warnings)
+  assert.ok(miss.cashier <= 2 && miss.manager <= 5 && miss.super <= 7, JSON.stringify(miss));
   queries = 0; await s.get(SUPER);
   assert.strictEqual(queries, 1, 'a repeat inside the cache window asks the database only for the account (sign-in check)');
   let last;

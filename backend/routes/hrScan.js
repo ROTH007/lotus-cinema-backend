@@ -22,6 +22,7 @@ const shopTime = require('../utils/shopTime');
 const S = require('../hr/shiftRules');
 const { SCAN_DUPLICATE_SECONDS, pickAction } = require('../hr/scanRules');
 const cardCrypto = require('../hr/cardCrypto');
+const telegram = require('../utils/telegram'); // HR-5b: LotusBot alert on repeated unknown cards (the same point that writes the WARN audit row)
 const hr = require('./hr');
 const att = require('./hrAttendance');
 const { ShiftError } = require('./hrShifts');
@@ -99,7 +100,7 @@ router.post('/attendance/scan', ...gate, scanLimit, wrap(async (req, res) => {
   const card = cands.length ? await db.prepare(`SELECT card_id, employee_id, status, revoke_kind FROM employee_cards WHERE token_hash IN (${cands.map(() => '?').join(',')})`).get(...cands.map((c) => c.hash)) : null;
   const invalid = async (result, reason, f = {}) => {
     await logScan(db, { kind: 'PREVIEW', result, reason, scanned_by: me, cinema_id: cinemaId, ...f });
-    if (result === 'NOT_VALID_UNKNOWN') { const n = await countSince(db, me, ['NOT_VALID_UNKNOWN'], 600_000); if (n >= 5 && n % 5 === 0) await auditUser(db, me, 'HR_CARD_SCAN_DENIED', 'user', me, { reason: 'UNKNOWN_REPEATED', count: n, cinemaId }, 'WARN', req.ip); }
+    if (result === 'NOT_VALID_UNKNOWN') { const n = await countSince(db, me, ['NOT_VALID_UNKNOWN'], 600_000); if (n >= 5 && n % 5 === 0) await auditUser(db, me, 'HR_CARD_SCAN_DENIED', 'user', me, { reason: 'UNKNOWN_REPEATED', count: n, cinemaId }, 'WARN', req.ip); if (n >= 5 && n % 5 === 0 && telegram.status().configured) telegram.after(async () => { const c = await db.prepare('SELECT name FROM cinemas WHERE cinema_id = ?').get(cinemaId); const m = telegram.text.hrScanUnknown({ key: `hr-scan-unknown:${me}:${Math.floor(Date.now() / 600000)}:${n}`, branch: c && c.name, count: n }); await telegram.alert(m.key, m.text); }); }
     else await auditUser(db, me, 'HR_CARD_SCAN_DENIED', 'employee', f.employee_id, { cardId: f.card_id, reason: result === 'NOT_VALID_ENDED' ? 'EMPLOYMENT_ENDED' : 'REVOKED', cinemaId }, 'WARN', req.ip);
     return NO_STORE(res).status(NOT_VALID.status).json({ error: NOT_VALID.error, code: NOT_VALID.code });
   };

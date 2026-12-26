@@ -122,3 +122,13 @@ Written, not applied: `sql/hr_phase4b.postgres.sql` (one table, `card_scans`) an
 - **Privacy**: counts and branch names only (no name, phone, photo, card, note). Managers never get employment type, hires/endings/transfers, "needs attention" or scanner figures.
 - **Bounded**: two queries for on duty, one for the day/week tally, a handful for the headcount; 15 s cache keyed by tier and branch; `Server-Timing` header on both endpoints.
 - Pending (unchanged): response times on the real Neon database (measured only on SQLite and PGlite), real-pool concurrency (read-only here), least-privilege database roles.
+
+## HR-5b: HR bell, lifecycle news and LotusBot (derived, nothing stored)
+
+- **Bell:** `GET /api/notifications` now also answers the HR role (HR items only). HR and Superadmin get every branch; a branch manager gets their own branch at the roster tier (head manager: every branch, never head office); a manager never sees ended staff or account warnings.
+- **Action items (clear by themselves):** `HR_ACCOUNT_STILL_ACTIVE` (key `hr-account-open:<id>`, as before), `HR_ACCOUNT_NOT_ACTIVE`, `HR_ACCOUNT_BRANCH_DIFFERS` (the same three conditions as the employee list's "needs attention" filter), `HR_ATTENDANCE_INCOMPLETE` (key `hr-incomplete:<shiftId>`: the board's INCOMPLETE state).
+- **News (7 days, from the audit trail, key `hr-life:<auditId>`):** `HR_HIRED`, `HR_TRANSFERRED`, `HR_LEAVE_STARTED`, `HR_LEAVE_ENDED`, `HR_ENDED` (HR and Superadmin only). Only the action, the employee id and the branch ids are read; reasons and notes are never read.
+- **Privacy:** items carry the employee number (`LC-0007`) and branch names only. No migration: when the HR tables are missing the part is skipped and `hr` is named in `unavailable`.
+- **LotusBot (event-driven, same limits as before: one admin chat, 30 alerts an hour, in-memory dedupe):** an employment ended while the account is still active (same key as the bell); five unknown cards in ten minutes at a staff scanner (at the 5th, 10th, ...). Text: branch name and count only.
+- **Manual HR summary:** `POST /api/telegram/hr-summary` (Superadmin, 3 sends a minute, one at a time, audited as `TELEGRAM_HR_SUMMARY_SENT`): staff, on duty now, not arrived, late, incomplete, last 30 days, per branch, needs-attention counts. A part that cannot be read says "not available", never 0. No scheduler.
+

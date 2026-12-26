@@ -23,13 +23,18 @@ const rec = (r) => (r.clock_in_at || r.mark ? { clockIn: r.clock_in_at || null, 
 
 // ---------------------------------------------------------------- who is working now
 // `now` is the Phnom Penh wall clock 'YYYY-MM-DDTHH:MM'. cinemaId null = every branch.
+// OPEN attendance records (checked in, not out, not excused) of people still employed; no date filter, so a night shift that began yesterday is included
+async function openRows(db, cinemaId) {
+  return db.prepare(`SELECT a.employee_id, a.cinema_id, a.clock_in_at, ${SHIFT} FROM attendance a JOIN shifts s ON s.shift_id = a.shift_id JOIN employees e ON e.employee_id = a.employee_id
+    WHERE a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL AND a.clock_out_at IS NULL AND a.mark IS NULL AND e.status <> 'ENDED'${cinemaId == null ? '' : ' AND a.cinema_id = ?'} ORDER BY a.clock_in_at LIMIT ${MAX_ROWS + 1}`).all(...(cinemaId == null ? [] : [Number(cinemaId)]));
+}
+
 async function staffOnDuty(db, { cinemaId = null, now }) {
   const today = now.slice(0, 10), yesterday = S.addDays(today, -1);
-  const branchOpen = cinemaId == null ? '' : ' AND a.cinema_id = ?', branchShift = cinemaId == null ? '' : ' AND s.cinema_id = ?';
+  const branchShift = cinemaId == null ? '' : ' AND s.cinema_id = ?';
   const arg = cinemaId == null ? [] : [Number(cinemaId)];
 
-  const open = await db.prepare(`SELECT a.employee_id, a.cinema_id, a.clock_in_at, ${SHIFT} FROM attendance a JOIN shifts s ON s.shift_id = a.shift_id JOIN employees e ON e.employee_id = a.employee_id
-    WHERE a.status = 'ACTIVE' AND a.clock_in_at IS NOT NULL AND a.clock_out_at IS NULL AND a.mark IS NULL AND e.status <> 'ENDED'${branchOpen} ORDER BY a.clock_in_at LIMIT ${MAX_ROWS + 1}`).all(...arg);
+  const open = await openRows(db, cinemaId);
   // shifts that overlap today: started yesterday (night shift) or today, and not over before today
   const today_ = await db.prepare(`SELECT ${SHIFT}, ${REC} FROM shifts s JOIN employees e ON e.employee_id = s.employee_id LEFT JOIN attendance a ON a.shift_id = s.shift_id AND a.status = 'ACTIVE'
     WHERE s.kind = 'WORK' AND s.status = 'PLANNED' AND s.shift_date >= ? AND s.shift_date <= ? AND s.end_date >= ? AND e.status <> 'ENDED'${branchShift} LIMIT ${MAX_ROWS + 1}`).all(yesterday, today, today, ...arg);
@@ -144,4 +149,13 @@ async function scannerToday(db, { today }) {
   return { recordedIn: g('RECORDED_IN'), recordedOut: g('RECORDED_OUT'), notValid: g('NOT_VALID_UNKNOWN', 'NOT_VALID_REVOKED', 'NOT_VALID_ENDED'), refused: g('CONFIRM_REFUSED'), nothingToRecord: g('NO_ACTION', 'DUPLICATE') };
 }
 
-module.exports = { MAX_ROWS, staffOnDuty, attendanceDays, workforce, attention, scannerToday };
+// HR-5b: the INCOMPLETE records (open, and the shift ended more than the close-after window ago) as rows for the bell: ids and dates only, newest shift first.
+async function incompleteRecords(db, { cinemaId = null, now, limit = 21 }) {
+  const out = [];
+  for (const r of capped(await openRows(db, cinemaId))) {
+    if (A.derive(S.fromRow(r), { clockIn: r.clock_in_at, clockOut: null, mark: null }, now).state === 'INCOMPLETE') out.push({ shiftId: Number(r.shift_id), employeeId: Number(r.employee_id), cinemaId: Number(r.cinema_id), date: r.shift_date });
+  }
+  return out.sort((x, y) => (y.date < x.date ? -1 : y.date > x.date ? 1 : y.shiftId - x.shiftId)).slice(0, limit);
+}
+
+module.exports = { MAX_ROWS, staffOnDuty, incompleteRecords, attendanceDays, workforce, attention, scannerToday };

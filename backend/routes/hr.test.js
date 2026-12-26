@@ -79,7 +79,8 @@ test('an HR account can use HR and nothing else: no POS, no reports, no account 
     ['GET', '/api/users/staff'], ['POST', '/api/users', { username: 'n', email: 'n@x', password: 'Aa1!aaaaaaaa', role: 'MANAGER' }], ['PUT', '/api/users/1/role', { role: 'MANAGER' }], ['GET', '/api/users/1/history']]) {
     const r = await s.call(HRA, m, p, b); assert.strictEqual(r.status, 403, `${m} ${p} -> ${r.status}`);
   }
-  assert.strictEqual((await s.call(HRA, 'GET', '/api/notifications')).status, 403);
+  const bell = await s.call(HRA, 'GET', '/api/notifications'); // HR-5b: the HR role has the bell, with HR items only
+  assert.ok(bell.status === 200 && bell.body.items.every((i) => i.type.startsWith('HR_')), 'the bell answers the HR role with HR items only');
 });
 
 test('the HR role is created and listed through the existing account screens; it is company-wide (no cinema)', async (t) => {

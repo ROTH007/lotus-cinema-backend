@@ -24,6 +24,7 @@ const attSchema = require('../hr/attendanceSchema');
 const cardSchema = require('../hr/cardSchema');
 const scanSchema = require('../hr/scanSchema');
 const { jpeg } = require('../utils/imageFixtures');
+const telegram = require('../utils/telegram');
 
 const MGR1 = 4, HEAD = 5, SUPER = 6, TICKET = 9, MGR2 = 10, HRA = 11;
 const ROLE = { 4: 'MANAGER', 5: 'MANAGER', 6: 'SUPERADMIN', 9: 'TICKET_STAFF', 10: 'MANAGER', 11: 'HR' };
@@ -271,4 +272,53 @@ test('an ON_LEAVE person is flagged in the preview (as the manual board flags th
   const { e, token } = await s.person(); await s.shift(e, D(1), '09:00', '17:00'); s.clock(at(D(1), '09:00'));
   assert.strictEqual((await s.call(HRA, 'POST', `/api/hr/employees/${e}/status`, { status: 'ON_LEAVE' })).status, 200);
   const p = await s.scan(MGR1, token); assert.strictEqual(p.status, 200, p.text); assert.strictEqual(p.body.person.onLeave, true);
+});
+
+// ---- HR-5b: LotusBot alerts from the HR routes (the Telegram module is replaced by a recorder here: no network; the real text builders run)
+function recordTelegram(t, configured = true) {
+  const sent = [], was = { status: telegram.status, alert: telegram.alert };
+  telegram.status = () => ({ configured }); telegram.alert = async (key, text) => { sent.push({ key, text }); return { ok: true }; };
+  t.after(() => Object.assign(telegram, was));
+  return sent;
+}
+const settle = () => new Promise((r) => setTimeout(r, 60));
+
+test('LotusBot: repeated unknown cards alert at the 5th and 10th, with the branch and the count only; not configured = nothing', async (t) => {
+  const s = await setup(t);
+  const sent = recordTelegram(t);
+  const tok = () => 'LC1.' + crypto.randomBytes(32).toString('base64url');
+  const tokens = [];
+  for (let i = 0; i < 4; i++) { tokens.push(tok()); await s.scan(MGR1, tokens[i]); }
+  await settle(); assert.strictEqual(sent.length, 0, 'four unknown cards are not an alert');
+  tokens.push(tok()); await s.scan(MGR1, tokens[4]); await settle();
+  assert.strictEqual(sent.length, 1);
+  assert.match(sent[0].key, /^hr-scan-unknown:/);
+  assert.match(sent[0].text, /5 unknown cards in the last 10 minutes/);
+  assert.match(sent[0].text, /Branch: \S/);
+  for (let i = 5; i < 10; i++) { tokens.push(tok()); await s.scan(MGR1, tokens[i]); }
+  await settle(); assert.strictEqual(sent.length, 2, 'the 10th is a second, different alert'); assert.notStrictEqual(sent[0].key, sent[1].key);
+  for (const m of sent) for (const x of [...tokens, 'LC1.', 'hrA', 'mgr1', 'boss']) assert.ok(!m.text.includes(x) && !m.key.includes(x), `leaked: ${x}`);
+});
+
+test('LotusBot: nothing is sent when Telegram is not set up', async (t) => {
+  const s = await setup(t);
+  const sent = recordTelegram(t, false);
+  for (let i = 0; i < 5; i++) await s.scan(MGR1, 'LC1.' + crypto.randomBytes(32).toString('base64url'));
+  await settle(); assert.deepStrictEqual(sent, []);
+});
+
+test('LotusBot: ending an employment while the sign-in account is still active alerts once with the branch only; no account, no alert; the key is the bell\'s key', async (t) => {
+  const s = await setup(t);
+  const sent = recordTelegram(t);
+  const withAccount = await s.emp({ fullName: 'Secret Sovann', userId: 1 });
+  const end = await s.call(HRA, 'POST', `/api/hr/employees/${withAccount}/end`, { endDate: today(), reason: 'Resigned: private reason text' });
+  assert.strictEqual(end.status, 200, end.text); assert.strictEqual(end.body.accountStillActive, true);
+  await settle();
+  assert.strictEqual(sent.length, 1);
+  assert.strictEqual(sent[0].key, `hr-account-open:${withAccount}`);
+  assert.match(sent[0].text, /sign-in account is still active/); assert.match(sent[0].text, /Branch: \S/);
+  for (const x of ['Secret Sovann', 'private reason', 'LC-', 'cashA', String(withAccount) + ' ']) assert.ok(!sent[0].text.includes(x), `leaked: ${x}`);
+  const noAccount = await s.emp({ fullName: 'No Account' });
+  assert.strictEqual((await s.call(HRA, 'POST', `/api/hr/employees/${noAccount}/end`, { endDate: today(), reason: 'Contract finished' })).status, 200);
+  await settle(); assert.strictEqual(sent.length, 1, 'a person without an account raises no alert');
 });

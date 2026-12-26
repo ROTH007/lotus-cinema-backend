@@ -35,6 +35,7 @@ const { branchesByCinema } = require('../utils/showtimeBranch');
 const { isMissingTable, isUniqueViolation } = require('../utils/dbErrors');
 const cardHook = require('../hr/cardHook'); // HR-4a: ID cards (no effect until the cards table exists; the database revokes the card itself when employment ends)
 const attendanceHook = require('../hr/attendanceHook'); // HR-3: attendance (no effect until the attendance table exists)
+const telegram = require('../utils/telegram'); // HR-5b: LotusBot alert when a person leaves but the account stays active (after the answer, best effort)
 const shiftHook = require('../hr/shiftHook'); // HR-2: future shifts when a person is transferred or leaves (no effect until the shifts table exists)
 
 const DEPARTMENTS = ['FRONT_OF_HOUSE', 'CONCESSIONS', 'PROJECTION', 'CLEANING', 'SECURITY', 'MANAGEMENT', 'HEAD_OFFICE'];
@@ -343,6 +344,12 @@ router.post('/employees/:id/end', ...writes, wrap(async (req, res) => {
     await auditUser(db, req.user.id, 'HR_EMPLOYEE_ENDED', 'employee', id, { endDate: b.endDate, reason, accountStillActive: !!(account && account.status === 'ACTIVE'), ...(cancelledShifts ? { cancelledShifts } : {}) }, 'WARN', req.ip);
   })();
   res.json({ ok: true, accountStillActive: !!(account && account.status === 'ACTIVE'), cancelledShifts });
+  // LotusBot, same key as the bell item (hr-account-open:<id>); branch name only, never the person. Never awaited, never able to fail this request.
+  if (account && account.status === 'ACTIVE' && telegram.status().configured) telegram.after(async () => {
+    const c = cur && cur.cinema_id != null ? await db.prepare('SELECT name FROM cinemas WHERE cinema_id = ?').get(Number(cur.cinema_id)) : null;
+    const m = telegram.text.hrAccountOpen({ id, branch: c && c.name });
+    await telegram.alert(m.key, m.text);
+  });
 }));
 
 router.post('/employees/:id/assignments', ...writes, wrap(async (req, res) => {

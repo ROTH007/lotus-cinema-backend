@@ -185,7 +185,8 @@ test('HR-1 routes on Postgres through the real adapter: dialect, privacy tiers, 
   tick();
   const bell = (await call(SUPER, 'GET', '/api/notifications')).body.items.find((i) => i.type === 'HR_ACCOUNT_STILL_ACTIVE');
   ok(bell && bell.key === `hr-account-open:${leaver}` && bell.params.employeeNo === `LC-${String(leaver).padStart(4, '0')}`, 'the Superadmin bell shows the ended employee with an active account', bell);
-  ok((await call(HRA, 'GET', '/api/notifications')).status === 403 && !(await call(MGR1, 'GET', '/api/notifications')).text.includes('HR_ACCOUNT'), 'nobody else gets that item');
+  const hrBell = await call(HRA, 'GET', '/api/notifications'); // HR-5b: HR has the bell too (HR items only, sent to the HR page, not to Manager Access)
+  ok(hrBell.status === 200 && hrBell.body.items.some((i) => i.key === `hr-account-open:${leaver}` && i.section === 'HR_STAFF') && hrBell.body.items.every((i) => i.type.startsWith('HR_')) && !(await call(MGR1, 'GET', '/api/notifications')).text.includes('HR_ACCOUNT'), 'HR sees the item (HR items only); a branch manager never gets it');
   await pg.exec(`UPDATE users SET status = 'DEACTIVATED' WHERE user_id = ${TICKET}`); // the Superadmin deactivates it through the lifecycle
   tick();
   ok(!(await call(SUPER, 'GET', '/api/notifications')).body.items.some((i) => i.type === 'HR_ACCOUNT_STILL_ACTIVE'), 'the item clears once the account is not ACTIVE');
@@ -217,7 +218,8 @@ test('HR-1 routes on Postgres through the real adapter: dialect, privacy tiers, 
   const stale = (m, p, b) => call(SUPER, m, p, b, { role: 'SUPERADMIN' });
   for (const [m, p, b] of [['POST', `/api/hr/employees/${ownRec}/status`, { status: 'ON_LEAVE' }], ['PUT', `/api/hr/employees/${ownRec}`, { position: 'Again' }], ['POST', `/api/hr/employees/${ownRec}/account-unlink`, {}], ['POST', `/api/hr/employees/${e2}/account-link`, { userId: SUPER }]])
     ok((await stale(m, p, b)).body.code === 'SELF_RECORD', `a demoted Superadmin with an old token is an HR officer: ${m} ${p}`);
-  ok((await stale('GET', '/api/notifications')).status === 403 && (await stale('POST', `/api/hr/employees/${e2}/account-link`, { userId: SUPER2 })).body.code === 'ACCOUNT_NEEDS_SUPERADMIN', 'and loses the Superadmin-only parts at once');
+  const demotedBell = await stale('GET', '/api/notifications');
+  ok(demotedBell.status === 200 && demotedBell.body.items.every((i) => i.type.startsWith('HR_')) && (await stale('POST', `/api/hr/employees/${e2}/account-link`, { userId: SUPER2 })).body.code === 'ACCOUNT_NEEDS_SUPERADMIN', 'and loses the Superadmin-only parts at once');
   await pg.exec(`UPDATE users SET role = 'SUPERADMIN' WHERE user_id = ${SUPER}`);
   // ending their own record neither closes nor weakens the account; the bell says so
   const endOwn = await call(SUPER, 'POST', `/api/hr/employees/${ownRec}/end`, { endDate: today(), reason: 'Handing over the desk' });

@@ -138,6 +138,38 @@ const text = {
     if (!en) return null;
     return { key: w.key, text: `System warning (${w.severity}): ${en}\nSee the console: System Status.\n\nការព្រមានប្រព័ន្ធ៖ សូមមើល ស្ថានភាពប្រព័ន្ធ។` };
   },
+  // HR-5b. Counts and branch names ONLY: never an employee name or number, phone, emergency contact, photo, card, ticket, reason or note. The builders read named
+  // fields and turn every number with Number(); anything else a caller passes in is ignored.
+  hrAccountOpen: ({ id, branch }) => ({
+    key: `hr-account-open:${id}`, // the bell's key for the same event
+    text: `An employment has ended but its sign-in account is still active.\nBranch: ${clip(branch || 'Head office')}\nDeactivate the account in the console: Manager Access.\n\nការងារបានបញ្ចប់ ប៉ុន្តែគណនីចូលប្រើនៅតែសកម្ម។\nសាខា៖ ${clip(branch || 'ការិយាល័យកណ្ដាល')}`,
+  }),
+  hrScanUnknown: ({ key, branch, count }) => ({
+    key,
+    text: `Cards that are not recognised keep being scanned at the staff scanner.\nBranch: ${clip(branch)}\n${Number(count) || 0} unknown cards in the last 10 minutes.\nCheck the scanner in the console: HR.\n\nកាតដែលមិនស្គាល់ត្រូវបានស្កេនម្ដងហើយម្ដងទៀតនៅម៉ាស៊ីនស្កេនបុគ្គលិក។\nសាខា៖ ${clip(branch)} · ${Number(count) || 0} ក្នុង ១០ នាទីចុងក្រោយ`,
+  }),
+  // null = could not be read: said so, never shown as 0
+  hrSummary: ({ day, at = new Date(), workforce, onDuty, attention, branches = [] }) => {
+    const n = (v) => (v == null ? 'not available' : String(Number(v) || 0));
+    const km = (v) => (v == null ? 'មិនមាន' : String(Number(v) || 0));
+    const w = workforce, d = onDuty, a = attention, l = w && w.lifecycle;
+    const rows = branches.map((b) => `- ${clip(b.name)}: ${n(b.current)} staff, ${n(b.onDuty)} on duty, ${n(b.notArrived)} not arrived`);
+    return [
+      `HR summary so far today, ${day} (Phnom Penh time)`,
+      `Report generated: ${ppStamp(at)} (Phnom Penh time). The day is not over; figures can still change.`,
+      '',
+      `Staff: ${n(w && w.current)} current (${n(w && w.active)} active, ${n(w && w.onLeave)} on leave)`,
+      `On duty now: ${n(d && d.onDuty)} · not arrived: ${n(d && d.notArrived)} · late today: ${n(d && d.late)} · incomplete records: ${n(d && d.incomplete)}`,
+      `Last 30 days: ${n(l && l.hired)} hired, ${n(l && l.ended)} ended, ${n(l && l.transfers)} transfers`,
+      ...(rows.length ? ['', 'By branch:', ...rows] : []),
+      '',
+      `Needs attention: accounts to check ${n(a && a.accounts)} · without a photo ${n(a && a.withoutPhoto)} · without a card ${n(a && a.withoutCard)} · branches with no shift planned tomorrow ${n(a && Array.isArray(a.branchesWithoutShiftTomorrow) ? a.branchesWithoutShiftTomorrow.length : null)}`,
+      'Counts only: no names. Open the console: HR.',
+      '',
+      `សង្ខេប HR ថ្ងៃនេះ ${day} (ម៉ោងភ្នំពេញ) បង្កើតនៅ ${ppStamp(at).slice(11)}`,
+      `បុគ្គលិក ${km(w && w.current)} · កំពុងធ្វើការ ${km(d && d.onDuty)} · មិនទាន់មក ${km(d && d.notArrived)} · យឺត ${km(d && d.late)}`,
+    ].join('\n');
+  },
   test: (at = new Date()) => `Test message from the Lotus Cinema console.\nSent ${ppStamp(at)} (Phnom Penh time).\nIf you can read this, alerts and reports will arrive in this chat.\n\nសារសាកល្បងពីប្រព័ន្ធ Lotus Cinema។`,
   // POS only, never added to online revenue. `open` is "as of the generated time".
   report: ({ day, report, open, at = new Date() }) => {
